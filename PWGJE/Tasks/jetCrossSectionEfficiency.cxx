@@ -12,9 +12,10 @@
 // Step-by-step event selection efficiency for MC particle-level jets.
 // Two ordering variants exposed as separate process functions:
 //   - CollRecoFirst: reco collision required first, BC bits read from the reco-coll EvSel bitmask.
-//   - BcBitsFirst:   BC bits read from the MC truth BC, then truth-side SBP, then reco at the end.
+//   - BcBitsFirst:   BC bits read from the MC truth BC, then truth-side selections, then reco at the end.
 //
 /// \author Joonsuk Bae <joonsuk.bae@cern.ch>
+/// \author Wooseok Ham <wooseok.ham@cern.ch>
 
 #include "PWGJE/Core/JetDerivedDataUtilities.h"
 #include "PWGJE/Core/JetFindingUtilities.h"
@@ -23,9 +24,15 @@
 
 #include "Common/CCDB/EventSelectionParams.h"
 #include "Common/CCDB/RCTSelectionFlags.h"
+#include "Common/DataModel/EventSelection.h"
 
+#include <CCDB/BasicCCDBManager.h>
+#include <CommonConstants/LHCConstants.h>
 #include <CommonConstants/MathConstants.h>
+#include <DataFormatsITSMFT/DPLAlpideParam.h>
 #include <Framework/ASoA.h>
+#include <Framework/AnalysisDataModel.h>
+#include <Framework/AnalysisHelpers.h>
 #include <Framework/AnalysisTask.h>
 #include <Framework/Configurable.h>
 #include <Framework/HistogramRegistry.h>
@@ -33,12 +40,17 @@
 #include <Framework/InitContext.h>
 #include <Framework/runDataProcessing.h>
 
+#include <TAxis.h>
 #include <TH1.h>
 #include <TH2.h>
 
+#include <cinttypes>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <vector>
 
 using namespace o2;
 using namespace o2::framework;
@@ -48,7 +60,7 @@ struct JetCrossSectionEfficiency {
 
   HistogramRegistry registry;
 
-  Configurable<std::string> eventSelections{"eventSelections", "sel8", "selTVX | selMC | selMCFull | sel8 | sel8Full"};
+  Configurable<std::string> eventSelections{"eventSelections", "sel8", "selTVX | selMC | selMCFull | sel8 | sel8Full | sel8FullPbPb"};
   Configurable<bool> skipMBGapEvents{"skipMBGapEvents", false, "reject min-bias gap events from hybrid MB+JJ MC productions"};
   Configurable<float> vertexZCut{"vertexZCut", 10.0f, "Accepted z-vertex range"};
   Configurable<float> centralityMin{"centralityMin", -999.0f, "minimum centrality"};
@@ -77,12 +89,36 @@ struct JetCrossSectionEfficiency {
   Configurable<bool> applyRCT{"applyRCT", true, "apply RCT_pass step in the cascade (false: force the RCT step to pass)"};
   Configurable<std::string> rctSelectionsLabel{"rctSelectionsLabel", "CBT_hadronPID", "RCT selection preset name (see RCTSelectionFlags)"};
 
+  // The reconstructed occupancy bits cannot be evaluated before hasColl.
+  // These configurables define the truth-only approximation used by sel8FullPbPb.
+  Configurable<std::string> truthRofCcdbUrl{"truthRofCcdbUrl", "http://alice-ccdb.cern.ch", "CCDB URL used to retrieve ITS ROF parameters for sel8FullPbPb truth selections"};
+  Configurable<int> truthRofOffsetInBC{"truthRofOffsetInBC", -1, "ITS ROF bias in BC for sel8FullPbPb truth selections; -1 retrieves DPLAlpideParam from CCDB"};
+  Configurable<int> truthRofLengthInBC{"truthRofLengthInBC", -1, "ITS ROF length in BC for sel8FullPbPb truth selections; -1 retrieves DPLAlpideParam from CCDB"};
+  Configurable<float> truthTimeRangeStandardMinUs{"truthTimeRangeStandardMinUs", -4.0f, "truth lower time range in us; follows kNoCollInTimeRangeStandard"};
+  Configurable<float> truthTimeRangeStandardMaxUs{"truthTimeRangeStandardMaxUs", 2.0f, "truth upper time range in us; follows kNoCollInTimeRangeStandard"};
+  Configurable<float> truthTimeRangeNarrowUs{"truthTimeRangeNarrowUs", 0.25f, "truth narrow time range in us; follows kNoCollInTimeRangeStandard"};
+  Configurable<float> truthFT0CActivityMinForTrackProxy{"truthFT0CActivityMinForTrackProxy", 0.0f, "minimum multFT0C truth activity used as an ITS-track-presence proxy"};
+  Configurable<float> truthFT0CActivityThresholdTimeRange{"truthFT0CActivityThresholdTimeRange", 8000.0f, "multFT0C truth proxy threshold for NoCollInTimeRangeStandard; reco uses FT0C amplitude, so validate or tune this value"};
+  Configurable<float> truthFT0CActivityThresholdROF{"truthFT0CActivityThresholdROF", 5000.0f, "multFT0C truth proxy threshold for NoCollInRofStandard; reco uses FT0C amplitude, so validate or tune this value"};
+  Configurable<float> truthRofCloseVzMax{"truthRofCloseVzMax", 0.3f, "maximum truth |delta z| in cm for the NoCollInRofStandard track-presence proxy"};
+
   o2::aod::rctsel::RCTFlagsChecker rctChecker;
   uint64_t rctMask = 0;
+  Service<o2::ccdb::BasicCCDBManager> ccdb{};
+
+  int cachedTruthRofRun = std::numeric_limits<int>::min();
+  int64_t cachedTruthRofOffsetInBC = -1;
+  int64_t cachedTruthRofLengthInBC = -1;
 
   bool applyTFB = true;
   bool applyROFB = true;
   bool applySBP = true;
+  bool applyNoCollInTimeRangeStandard = false;
+  bool applyNoCollInRofStandard = false;
+  bool isSel8FullPbPb = false;
+
+  std::vector<std::string> collRecoFirstLabels;
+  std::vector<std::string> bcBitsFirstLabels;
 
   enum AcceptSplitCollisionsOptions {
     NonSplitOnly = 0,
@@ -90,133 +126,231 @@ struct JetCrossSectionEfficiency {
     SplitOkCheckFirstAssocCollOnly // 2
   };
 
-  static constexpr float configSwitchLow = -98.0f;
-  static constexpr float configSwitchHigh = 9998.0f;
-  static constexpr float kBrokenPtHardSentinel = 1.0f;
+  enum BinPbPbTruthSelectionOnly {
+    PbPbTruthSelectionOnlyInel = 1,
+    PbPbTruthSelectionOnlyRct = 2,
+    PbPbTruthSelectionOnlyTvx = 3,
+    PbPbTruthSelectionOnlyNoTimeFrameBorder = 4,
+    PbPbTruthSelectionOnlyNoItsRofBorder = 5,
+    PbPbTruthSelectionOnlySelection = 6,
+    PbPbTruthSelectionOnlyHasCollision = 7,
+    PbPbTruthSelectionOnlyVertexZ = 8,
+    PbPbTruthSelectionOnlyNoSplit = 9,
+    PbPbTruthSelectionOnlyNBins = 9
+  };
 
-  // CollRecoFirst: reco collision required first; BC bits read from the reco-coll EvSels.
-  static constexpr int kBinCRF_Inel = 1;
-  static constexpr int kBinCRF_RctPass = 2;
-  static constexpr int kBinCRF_HasColl = 3;
-  static constexpr int kBinCRF_Zreco = 4;
-  static constexpr int kBinCRF_NoSplit = 5;
-  static constexpr int kBinCRF_TVX = 6;
-  static constexpr int kBinCRF_TFB = 7;
-  static constexpr int kBinCRF_ROFB = 8;
-  static constexpr int kBinCRF_SBP = 9;
-  static constexpr int kBinCRF_N = 9;
+  static constexpr float ConfigSwitchLow = -98.0f;
+  static constexpr float ConfigSwitchHigh = 9998.0f;
+  static constexpr float BrokenPtHardSentinel = 1.0f;
+  static constexpr int MinITSClustersForOccupancy = 5;
 
-  // BcBitsFirst: BC bits read from the MC truth BC; SBP from a Preslice count
-  // (exactly one MC collision per truth BC) so it works before requiring reco.
-  static constexpr int kBinBBF_Inel = 1;
-  static constexpr int kBinBBF_RctPass = 2;
-  static constexpr int kBinBBF_TVX = 3;
-  static constexpr int kBinBBF_TFB = 4;
-  static constexpr int kBinBBF_ROFB = 5;
-  static constexpr int kBinBBF_TruthSBP = 6;
-  static constexpr int kBinBBF_HasColl = 7;
-  static constexpr int kBinBBF_Zreco = 8;
-  static constexpr int kBinBBF_NoSplit = 9;
-  static constexpr int kBinBBF_N = 9;
+  struct TruthPbPbSelections {
+    bool valid = false;
+    bool noCollInTimeRangeStandard = false;
+    bool noCollInRofStandard = false;
+  };
+
+  using JetCollisionsMCDWithParent = soa::Join<aod::JetCollisionsMCD, aod::JCollisionPIs>;
+  using CollisionsWithEvSels = soa::Join<aod::Collisions, aod::EvSels>;
+  using FullTracksIU = soa::Join<aod::TracksIU, aod::TracksExtra>;
+
+  Partition<FullTracksIU> pvTracks = ((aod::track::flags & static_cast<uint32_t>(o2::aod::track::PVContributor)) == static_cast<uint32_t>(o2::aod::track::PVContributor));
+  Preslice<FullTracksIU> pvTracksPerCollision = aod::track::collisionId;
+
+  enum EventSelectionPreset {
+    PresetSelTvx = 0,
+    PresetSelMc,
+    PresetSelMcFull,
+    PresetSel8,
+    PresetSel8Full,
+    PresetSel8FullPbPb,
+    PresetInvalid
+  };
+
+  static EventSelectionPreset getEventSelectionPreset(const std::string& preset)
+  {
+    if (preset == "selTVX") {
+      return PresetSelTvx;
+    }
+    if (preset == "selMC") {
+      return PresetSelMc;
+    }
+    if (preset == "selMCFull") {
+      return PresetSelMcFull;
+    }
+    if (preset == "sel8") {
+      return PresetSel8;
+    }
+    if (preset == "sel8Full") {
+      return PresetSel8Full;
+    }
+    if (preset == "sel8FullPbPb") {
+      return PresetSel8FullPbPb;
+    }
+    return PresetInvalid;
+  }
 
   Preslice<aod::JetMcCollisions> mcCollsPerBC = aod::jmccollision::bcId;
 
   void init(InitContext&)
   {
-    if (!(acceptSplitCollisions == NonSplitOnly || acceptSplitCollisions == SplitOkCheckAnyAssocColl || acceptSplitCollisions == SplitOkCheckFirstAssocCollOnly)) {
+    if (acceptSplitCollisions != NonSplitOnly &&
+        acceptSplitCollisions != SplitOkCheckAnyAssocColl &&
+        acceptSplitCollisions != SplitOkCheckFirstAssocCollOnly) {
       LOGF(fatal, "Configurable acceptSplitCollisions has wrong input value; stopping workflow");
     }
 
     rctChecker.init(static_cast<std::string>(rctSelectionsLabel));
     rctMask = rctChecker.value();
 
-    const std::string es = eventSelections;
-    if (es == "selTVX") {
-      applyTFB = false;
-      applyROFB = false;
-      applySBP = false;
-    } else if (es == "selMC") {
-      applyTFB = true;
-      applyROFB = false;
-      applySBP = false;
-    } else if (es == "selMCFull") {
-      applyTFB = true;
-      applyROFB = false;
-      applySBP = true;
-    } else if (es == "sel8") {
-      applyTFB = true;
-      applyROFB = true;
-      applySBP = false;
-    } else if (es == "sel8Full") {
-      applyTFB = true;
-      applyROFB = true;
-      applySBP = true;
-    } else {
-      LOGF(fatal, "Configurable eventSelections=%s not supported; use selTVX, selMC, selMCFull, sel8, or sel8Full", es.c_str());
+    switch (getEventSelectionPreset(static_cast<std::string>(eventSelections))) {
+      case PresetSelTvx:
+        applyTFB = false;
+        applyROFB = false;
+        applySBP = false;
+        break;
+      case PresetSelMc:
+        applyTFB = true;
+        applyROFB = false;
+        applySBP = false;
+        break;
+      case PresetSelMcFull:
+        applyTFB = true;
+        applyROFB = false;
+        applySBP = true;
+        break;
+      case PresetSel8:
+        applyTFB = true;
+        applyROFB = true;
+        applySBP = false;
+        break;
+      case PresetSel8Full:
+        applyTFB = true;
+        applyROFB = true;
+        applySBP = true;
+        break;
+      case PresetSel8FullPbPb:
+        applyTFB = true;
+        applyROFB = true;
+        applySBP = false;
+        applyNoCollInTimeRangeStandard = true;
+        applyNoCollInRofStandard = true;
+        isSel8FullPbPb = true;
+        break;
+      default:
+        LOGF(fatal, "Configurable eventSelections=%s not supported; use selTVX, selMC, selMCFull, sel8, sel8Full, or sel8FullPbPb", static_cast<std::string>(eventSelections).c_str());
+        break;
     }
+
+    if (doprocessCrossSectionEfficiencyBcBitsFirst && isSel8FullPbPb &&
+        (truthRofOffsetInBC < 0 || truthRofLengthInBC <= 0)) {
+      ccdb->setURL(static_cast<std::string>(truthRofCcdbUrl));
+      ccdb->setCaching(true);
+      ccdb->setLocalObjectValidityChecking();
+    }
+
+    // Preserve the upstream binning and order for existing presets.
+    // sel8FullPbPb replaces the SBP stage with the two PbPb occupancy selections.
+    collRecoFirstLabels = {"INEL", "+RCT_pass", "+hasRecoColl", "+|zReco|<10", "+noSplit", "+kTVX", "+kNoTFB", "+kNoITSROFB"};
+    bcBitsFirstLabels = {"INEL", "+RCT_pass", "+kTVX(truth)", "+kNoTFB(truth)", "+kNoITSROFB(truth)"};
+    if (isSel8FullPbPb) {
+      collRecoFirstLabels.emplace_back("+kNoCollInTimeRangeStandard");
+      collRecoFirstLabels.emplace_back("+kNoCollInRofStandard");
+      bcBitsFirstLabels.emplace_back("+kNoCollInTimeRangeStandard(truth)");
+      bcBitsFirstLabels.emplace_back("+kNoCollInRofStandard(truth)");
+      bcBitsFirstLabels.emplace_back("+hasColl");
+      bcBitsFirstLabels.emplace_back("+|zReco|<10");
+      bcBitsFirstLabels.emplace_back("+noSplit");
+    } else {
+      collRecoFirstLabels.emplace_back("+kNoSBP");
+      bcBitsFirstLabels.emplace_back("+kNoSBP(truth)");
+      bcBitsFirstLabels.emplace_back("+hasColl");
+      bcBitsFirstLabels.emplace_back("+|zReco|<10");
+      bcBitsFirstLabels.emplace_back("+noSplit");
+    }
+
+    auto setAxisLabels = [](TAxis* axis, const std::vector<std::string>& labels) {
+      for (size_t i = 0; i < labels.size(); ++i) {
+        axis->SetBinLabel(static_cast<int>(i + 1), labels[i].c_str());
+      }
+    };
 
     AxisSpec jetPtAxis = {200, 0., jetPtMax, "#it{p}_{T} (GeV/#it{c})"};
 
     if (doprocessCrossSectionEfficiency) {
-      AxisSpec axCRF = {kBinCRF_N, 0.5, static_cast<double>(kBinCRF_N) + 0.5, "event selection (CollRecoFirst)"};
+      AxisSpec axisSelectionCollRecoFirst = {static_cast<int>(collRecoFirstLabels.size()), 0.5, static_cast<double>(collRecoFirstLabels.size()) + 0.5, "event selection (CollRecoFirst)"};
       registry.add("h2_jet_pt_part_eventselection_collRecoFirst",
                    "part jet pT vs event selection (CollRecoFirst);#it{p}_{T,jet}^{part} (GeV/#it{c});event selection;counts",
-                   {HistType::kTH2F, {jetPtAxis, axCRF}});
-      auto hCRF2 = registry.get<TH2>(HIST("h2_jet_pt_part_eventselection_collRecoFirst"));
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_Inel, "INEL");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_RctPass, "+RCT_pass");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_HasColl, "+hasRecoColl");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_Zreco, "+|zReco|<10");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_NoSplit, "+noSplit");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_TVX, "+kTVX");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_TFB, "+kNoTFB");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_ROFB, "+kNoITSROFB");
-      hCRF2->GetYaxis()->SetBinLabel(kBinCRF_SBP, "+kNoSBP");
+                   {HistType::kTH2F, {jetPtAxis, axisSelectionCollRecoFirst}});
+      setAxisLabels(registry.get<TH2>(HIST("h2_jet_pt_part_eventselection_collRecoFirst"))->GetYaxis(), collRecoFirstLabels);
 
       registry.add("h_mccollisions_eventselection_collRecoFirst",
                    "number of mc events vs event selection (CollRecoFirst);event selection;entries",
-                   {HistType::kTH1F, {{kBinCRF_N, 0.5, static_cast<double>(kBinCRF_N) + 0.5}}});
-      auto hCRF1 = registry.get<TH1>(HIST("h_mccollisions_eventselection_collRecoFirst"));
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_Inel, "INEL");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_RctPass, "+RCT_pass");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_HasColl, "+hasRecoColl");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_Zreco, "+|zReco|<10");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_NoSplit, "+noSplit");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_TVX, "+kTVX");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_TFB, "+kNoTFB");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_ROFB, "+kNoITSROFB");
-      hCRF1->GetXaxis()->SetBinLabel(kBinCRF_SBP, "+kNoSBP");
+                   {HistType::kTH1F, {axisSelectionCollRecoFirst}});
+      setAxisLabels(registry.get<TH1>(HIST("h_mccollisions_eventselection_collRecoFirst"))->GetXaxis(), collRecoFirstLabels);
     }
 
     if (doprocessCrossSectionEfficiencyBcBitsFirst) {
-      AxisSpec axBBF = {kBinBBF_N, 0.5, static_cast<double>(kBinBBF_N) + 0.5, "event selection (BcBitsFirst)"};
+      AxisSpec axisSelectionBcBitsFirst = {static_cast<int>(bcBitsFirstLabels.size()), 0.5, static_cast<double>(bcBitsFirstLabels.size()) + 0.5, "event selection (BcBitsFirst)"};
       registry.add("h2_jet_pt_part_eventselection_bcBitsFirst",
                    "part jet pT vs event selection (BcBitsFirst);#it{p}_{T,jet}^{part} (GeV/#it{c});event selection;counts",
-                   {HistType::kTH2F, {jetPtAxis, axBBF}});
-      auto hBBF2 = registry.get<TH2>(HIST("h2_jet_pt_part_eventselection_bcBitsFirst"));
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_Inel, "INEL");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_RctPass, "+RCT_pass");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_TVX, "+kTVX(truth)");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_TFB, "+kNoTFB(truth)");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_ROFB, "+kNoITSROFB(truth)");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_TruthSBP, "+kNoSBP(truth)");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_HasColl, "+hasColl");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_Zreco, "+|zReco|<10");
-      hBBF2->GetYaxis()->SetBinLabel(kBinBBF_NoSplit, "+noSplit");
+                   {HistType::kTH2F, {jetPtAxis, axisSelectionBcBitsFirst}});
+      setAxisLabels(registry.get<TH2>(HIST("h2_jet_pt_part_eventselection_bcBitsFirst"))->GetYaxis(), bcBitsFirstLabels);
 
       registry.add("h_mccollisions_eventselection_bcBitsFirst",
                    "number of mc events vs event selection (BcBitsFirst);event selection;entries",
-                   {HistType::kTH1F, {{kBinBBF_N, 0.5, static_cast<double>(kBinBBF_N) + 0.5}}});
-      auto hBBF1 = registry.get<TH1>(HIST("h_mccollisions_eventselection_bcBitsFirst"));
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_Inel, "INEL");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_RctPass, "+RCT_pass");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_TVX, "+kTVX(truth)");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_TFB, "+kNoTFB(truth)");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_ROFB, "+kNoITSROFB(truth)");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_TruthSBP, "+kNoSBP(truth)");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_HasColl, "+hasColl");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_Zreco, "+|zReco|<10");
-      hBBF1->GetXaxis()->SetBinLabel(kBinBBF_NoSplit, "+noSplit");
+                   {HistType::kTH1F, {axisSelectionBcBitsFirst}});
+      setAxisLabels(registry.get<TH1>(HIST("h_mccollisions_eventselection_bcBitsFirst"))->GetXaxis(), bcBitsFirstLabels);
+
+      if (isSel8FullPbPb) {
+        AxisSpec axisPbPbTruthSelectionOnly = {PbPbTruthSelectionOnlyNBins, 0.5, static_cast<double>(PbPbTruthSelectionOnlyNBins) + 0.5, "event selection (PbPb truth-only)"};
+        std::vector<std::string> timeRangeOnlyLabels = {"INEL", "+RCT_pass", "+kTVX(truth)", "+kNoTFB(truth)", "+kNoITSROFB(truth)", "+kNoCollInTimeRangeStandard(truth)", "+hasColl", "+|zReco|<10", "+noSplit"};
+        std::vector<std::string> rofOnlyLabels = {"INEL", "+RCT_pass", "+kTVX(truth)", "+kNoTFB(truth)", "+kNoITSROFB(truth)", "+kNoCollInRofStandard(truth)", "+hasColl", "+|zReco|<10", "+noSplit"};
+
+        registry.add("h2_jet_pt_part_eventselection_bcBitsFirst_timeRangeOnly_truth",
+                     "part jet pT vs TimeRange-only truth selection;#it{p}_{T,jet}^{part} (GeV/#it{c});event selection;weighted counts",
+                     {HistType::kTH2F, {jetPtAxis, axisPbPbTruthSelectionOnly}});
+        registry.add("h_mccollisions_eventselection_bcBitsFirst_timeRangeOnly_truth",
+                     "weighted MC events vs TimeRange-only truth selection;event selection;weighted events",
+                     {HistType::kTH1F, {axisPbPbTruthSelectionOnly}});
+        setAxisLabels(registry.get<TH2>(HIST("h2_jet_pt_part_eventselection_bcBitsFirst_timeRangeOnly_truth"))->GetYaxis(), timeRangeOnlyLabels);
+        setAxisLabels(registry.get<TH1>(HIST("h_mccollisions_eventselection_bcBitsFirst_timeRangeOnly_truth"))->GetXaxis(), timeRangeOnlyLabels);
+
+        registry.add("h2_jet_pt_part_eventselection_bcBitsFirst_rofOnly_truth",
+                     "part jet pT vs ROF-only truth selection;#it{p}_{T,jet}^{part} (GeV/#it{c});event selection;weighted counts",
+                     {HistType::kTH2F, {jetPtAxis, axisPbPbTruthSelectionOnly}});
+        registry.add("h_mccollisions_eventselection_bcBitsFirst_rofOnly_truth",
+                     "weighted MC events vs ROF-only truth selection;event selection;weighted events",
+                     {HistType::kTH1F, {axisPbPbTruthSelectionOnly}});
+        setAxisLabels(registry.get<TH2>(HIST("h2_jet_pt_part_eventselection_bcBitsFirst_rofOnly_truth"))->GetYaxis(), rofOnlyLabels);
+        setAxisLabels(registry.get<TH1>(HIST("h_mccollisions_eventselection_bcBitsFirst_rofOnly_truth"))->GetXaxis(), rofOnlyLabels);
+      }
+    }
+
+    if (doprocessTruthMultFT0CvsRecoAmplitude) {
+      AxisSpec truthMultFT0CAxis = {500, -0.5, 499.5, "truth multFT0C"};
+      AxisSpec recoFT0CAmplitudeAxis = {1000, 0., 20000., "A_{FT0C}^{reco}"};
+      registry.add("h2_mccollision_mult_ft0c_found_ft0_sum_amp_c",
+                   "truth multFT0C vs reconstructed A_{FT0C};truth multFT0C;A_{FT0C}^{reco};weighted counts",
+                   {HistType::kTH2F, {truthMultFT0CAxis, recoFT0CAmplitudeAxis}});
+    }
+
+    if (doprocessTruthMultFT0CvsRecoITS567) {
+      AxisSpec truthMultFT0CAxis = {500, -0.5, 499.5, "truth multFT0C"};
+      AxisSpec recoNITS567Axis = {1000, -0.5, 999.5, "N_{ITS567}^{reco}"};
+      AxisSpec truthMultFT0CPositiveAxis = {2, -0.5, 1.5, "truth multFT0C > 0"};
+      AxisSpec recoNITS567PositiveAxis = {2, -0.5, 1.5, "N_{ITS567}^{reco} > 0"};
+      registry.add("h2_mccollision_mult_ft0c_reco_n_its567",
+                   "truth multFT0C vs reconstructed N_{ITS567};truth multFT0C;N_{ITS567}^{reco};weighted counts",
+                   {HistType::kTH2F, {truthMultFT0CAxis, recoNITS567Axis}});
+      registry.add("h2_mccollision_mult_ft0c_positive_vs_reco_its567_positive",
+                   "truth multFT0C activity vs reconstructed ITS567 activity;truth multFT0C > 0;N_{ITS567}^{reco} > 0;weighted counts",
+                   {HistType::kTH2F, {truthMultFT0CPositiveAxis, recoNITS567PositiveAxis}});
+      auto binaryActivity = registry.get<TH2>(HIST("h2_mccollision_mult_ft0c_positive_vs_reco_its567_positive"));
+      binaryActivity->GetXaxis()->SetBinLabel(1, "multFT0C = 0");
+      binaryActivity->GetXaxis()->SetBinLabel(2, "multFT0C > 0");
+      binaryActivity->GetYaxis()->SetBinLabel(1, "N_{ITS567} = 0");
+      binaryActivity->GetYaxis()->SetBinLabel(2, "N_{ITS567} > 0");
     }
   }
 
@@ -225,7 +359,7 @@ struct JetCrossSectionEfficiency {
   {
     float ptHardFromMc = ptHardCalcMethodSwitch;
     float storedPtHard = mccollision.ptHard();
-    if (storedPtHard > kBrokenPtHardSentinel && storedPtHard < ptHardCalcMethodSwitch) {
+    if (storedPtHard > BrokenPtHardSentinel && storedPtHard < ptHardCalcMethodSwitch) {
       ptHardFromMc = storedPtHard;
     }
     float weight = mccollision.weight();
@@ -234,16 +368,136 @@ struct JetCrossSectionEfficiency {
              : simPtRef / std::pow(weight, 1.0f / pTHatExponent);
   }
 
+  template <typename TBC>
+  bool configureTruthRofParameters(TBC const& truthBC)
+  {
+    if (truthRofOffsetInBC >= 0 && truthRofLengthInBC > 0) {
+      cachedTruthRofOffsetInBC = truthRofOffsetInBC;
+      cachedTruthRofLengthInBC = truthRofLengthInBC;
+      return true;
+    }
+
+    if (cachedTruthRofRun == truthBC.runNumber() && cachedTruthRofLengthInBC > 0) {
+      return true;
+    }
+
+    auto alppar = ccdb->getForTimeStamp<o2::itsmft::DPLAlpideParam<0>>("ITS/Config/AlpideParam", truthBC.timestamp());
+    if (alppar == nullptr) {
+      LOGF(fatal, "Could not retrieve ITS/Config/AlpideParam for sel8FullPbPb truth selections (run %d, timestamp %" PRIu64 ")", truthBC.runNumber(), static_cast<uint64_t>(truthBC.timestamp()));
+      return false;
+    }
+
+    cachedTruthRofRun = truthBC.runNumber();
+    cachedTruthRofOffsetInBC = truthRofOffsetInBC >= 0 ? truthRofOffsetInBC : alppar->roFrameBiasInBC;
+    cachedTruthRofLengthInBC = truthRofLengthInBC > 0 ? truthRofLengthInBC : alppar->roFrameLengthInBC;
+    if (cachedTruthRofLengthInBC <= 0) {
+      LOGF(fatal, "Invalid ITS ROF length %" PRId64 " BC for sel8FullPbPb truth selections", static_cast<int64_t>(cachedTruthRofLengthInBC));
+      return false;
+    }
+    LOGF(info, "sel8FullPbPb truth selections use ITS ROF offset %" PRId64 " and length %" PRId64 " BC for run %d", static_cast<int64_t>(cachedTruthRofOffsetInBC), static_cast<int64_t>(cachedTruthRofLengthInBC), cachedTruthRofRun);
+    return true;
+  }
+
+  int64_t truthRofId(uint64_t globalBC) const
+  {
+    // Match EventSelectionModule: use the ITS ROF bias and length from DPLAlpideParam, with one orbit added to avoid a negative numerator.
+    return (static_cast<int64_t>(globalBC) + o2::constants::lhc::LHCMaxBunches - cachedTruthRofOffsetInBC) / cachedTruthRofLengthInBC;
+  }
+
+  template <typename TMcCollision>
+  void requireValidTruthFT0CActivity(TMcCollision const& mccollision) const
+  {
+    if (mccollision.multFT0C() < 0.0f) {
+      LOGF(fatal, "sel8FullPbPb truth selection requires valid MC multFT0C, but multFT0C < 0 was found. Enable MC multiplicity information in the derived-data production.");
+    }
+  }
+
+  template <typename TMcCollision>
+  float truthFT0CActivity(TMcCollision const& mccollision) const
+  {
+    requireValidTruthFT0CActivity(mccollision);
+    return mccollision.multFT0C();
+  }
+
+  template <typename TMcCollision, typename TAllMcCollisions>
+  TruthPbPbSelections evaluateTruthPbPbSelections(TMcCollision const& mccollision, TAllMcCollisions const& allMcCollisions)
+  {
+    TruthPbPbSelections selections;
+    requireValidTruthFT0CActivity(mccollision);
+    auto truthBC = mccollision.template bc_as<aod::JBCs>();
+    const uint64_t currentGlobalBC = truthBC.globalBC();
+    if (currentGlobalBC == std::numeric_limits<uint64_t>::max() || !configureTruthRofParameters(truthBC)) {
+      return selections;
+    }
+
+    const int64_t currentRof = truthRofId(currentGlobalBC);
+    bool hasNarrowActivity = false;
+    bool hasHighActivityInTimeRange = false;
+    bool hasHighActivityInSameRof = false;
+    bool hasCloseVzActivityInSameRof = false;
+
+    // EventSelectionModule uses reconstructed foundGlobalBC, FT0C digit amplitudes and ITS layer 5-7 tracks.
+    // Those are unavailable for hasColl=false MC collisions.
+    // This truth-only approximation uses nominal MC BCs and multFT0C; its thresholds are intentionally configurable.
+    // The scan is limited to the current input chunk because JMcCollisions has no truth-side found-BC or time-frame association.
+    for (auto const& otherMcCollision : allMcCollisions) {
+      if (otherMcCollision.globalIndex() == mccollision.globalIndex()) {
+        continue;
+      }
+
+      auto otherTruthBC = otherMcCollision.template bc_as<aod::JBCs>();
+      const uint64_t otherGlobalBC = otherTruthBC.globalBC();
+      if (otherTruthBC.runNumber() != truthBC.runNumber() || otherGlobalBC == std::numeric_limits<uint64_t>::max()) {
+        continue;
+      }
+
+      const int64_t deltaGlobalBC = static_cast<int64_t>(otherGlobalBC) - static_cast<int64_t>(currentGlobalBC);
+      const float deltaTimeUs = static_cast<float>(deltaGlobalBC) * o2::constants::lhc::LHCBunchSpacingNS / 1000.0f;
+      const bool inNarrowWindow = std::abs(deltaTimeUs) < truthTimeRangeNarrowUs;
+      const bool inStandardTimeWindow = deltaTimeUs > truthTimeRangeStandardMinUs && deltaTimeUs < truthTimeRangeStandardMaxUs;
+      const bool isSameRof = truthRofId(otherGlobalBC) == currentRof;
+      if (!inNarrowWindow && !inStandardTimeWindow && !isSameRof) {
+        continue;
+      }
+
+      const float otherActivity = truthFT0CActivity(otherMcCollision);
+      const bool hasTrackPresenceProxy = otherActivity > truthFT0CActivityMinForTrackProxy;
+
+      if (inNarrowWindow && hasTrackPresenceProxy) {
+        hasNarrowActivity = true;
+      }
+      if (inStandardTimeWindow && otherActivity > truthFT0CActivityThresholdTimeRange) {
+        hasHighActivityInTimeRange = true;
+      }
+
+      if (isSameRof) {
+        if (otherActivity > truthFT0CActivityThresholdROF) {
+          hasHighActivityInSameRof = true;
+        }
+        // The reco bit uses ITS layer 5-7 tracks and reconstructed PV z.
+        // The truth approximation uses multFT0C and MC collision z instead.
+        if (hasTrackPresenceProxy && std::abs(otherMcCollision.posZ() - mccollision.posZ()) < truthRofCloseVzMax) {
+          hasCloseVzActivityInSameRof = true;
+        }
+      }
+    }
+
+    selections.valid = true;
+    selections.noCollInTimeRangeStandard = !hasNarrowActivity && !hasHighActivityInTimeRange;
+    selections.noCollInRofStandard = !hasHighActivityInSameRof && !hasCloseVzActivityInSameRof;
+    return selections;
+  }
+
   template <typename TTracks, typename TJets>
   bool isAcceptedJet(TJets const& jet)
   {
-    if (jetAreaFractionMin > configSwitchLow) {
+    if (jetAreaFractionMin > ConfigSwitchLow) {
       if (jet.area() < jetAreaFractionMin * o2::constants::math::PI * (jet.r() / 100.0) * (jet.r() / 100.0)) {
         return false;
       }
     }
-    bool checkConstituentMinPt = (leadingConstituentPtMinMCP > configSwitchLow);
-    bool checkConstituentMaxPt = (leadingConstituentPtMaxMCP < configSwitchHigh);
+    bool checkConstituentMinPt = (leadingConstituentPtMinMCP > ConfigSwitchLow);
+    bool checkConstituentMaxPt = (leadingConstituentPtMaxMCP < ConfigSwitchHigh);
     bool checkConstituentPt = checkConstituentMinPt || checkConstituentMaxPt;
 
     if (checkConstituentPt) {
@@ -264,6 +518,66 @@ struct JetCrossSectionEfficiency {
     }
     return true;
   }
+
+  void processTruthMultFT0CvsRecoAmplitude(aod::JetMcCollisions::iterator const& mccollision,
+                                           soa::SmallGroups<JetCollisionsMCDWithParent> const& collisions,
+                                           CollisionsWithEvSels const&,
+                                           aod::FT0s const& ft0s)
+  {
+    if (skipMBGapEvents && mccollision.getSubGeneratorId() == jetderiveddatautilities::JCollisionSubGeneratorId::mbGap) {
+      return;
+    }
+    if (mccollision.multFT0C() < 0.0f) {
+      return;
+    }
+    // A single associated JCollision gives a one-to-one MC-collision to reconstructed-collision association.
+    // The parent index restores the original EvSels relation used by EventSelectionModule.
+    if (collisions.size() != 1) {
+      return;
+    }
+    auto const& collision = collisions.begin();
+    auto originalCollision = collision.template collision_as<CollisionsWithEvSels>();
+    if (!originalCollision.has_foundFT0()) {
+      return;
+    }
+    auto foundFT0 = ft0s.rawIteratorAt(originalCollision.foundFT0Id());
+    registry.fill(HIST("h2_mccollision_mult_ft0c_found_ft0_sum_amp_c"), mccollision.multFT0C(), foundFT0.sumAmpC(), mccollision.weight());
+  }
+  PROCESS_SWITCH(JetCrossSectionEfficiency, processTruthMultFT0CvsRecoAmplitude,
+                 "truth multFT0C vs reconstructed foundFT0 A_FT0C for one-to-one MC/reco collision associations", false);
+
+  void processTruthMultFT0CvsRecoITS567(aod::JetMcCollisions::iterator const& mccollision,
+                                        soa::SmallGroups<JetCollisionsMCDWithParent> const& collisions,
+                                        CollisionsWithEvSels const&,
+                                        FullTracksIU const&)
+  {
+    if (skipMBGapEvents && mccollision.getSubGeneratorId() == jetderiveddatautilities::JCollisionSubGeneratorId::mbGap) {
+      return;
+    }
+    if (mccollision.multFT0C() < 0.0f) {
+      return;
+    }
+    // This matches EventSelectionModule::vTracksITS567perColl: only PV-contributor tracks with at least five ITS clusters are counted.
+    if (collisions.size() != 1) {
+      return;
+    }
+    auto const& collision = collisions.begin();
+    auto originalCollision = collision.template collision_as<CollisionsWithEvSels>();
+    auto const& collisionPvTracks = pvTracks.sliceBy(pvTracksPerCollision, originalCollision.globalIndex());
+    int nITS567 = 0;
+    for (const auto& track : collisionPvTracks) {
+      if (track.itsNCls() >= MinITSClustersForOccupancy) {
+        ++nITS567;
+      }
+    }
+
+    const float weight = mccollision.weight();
+    registry.fill(HIST("h2_mccollision_mult_ft0c_reco_n_its567"), mccollision.multFT0C(), nITS567, weight);
+    registry.fill(HIST("h2_mccollision_mult_ft0c_positive_vs_reco_its567_positive"),
+                  mccollision.multFT0C() > 0.0f, nITS567 > 0, weight);
+  }
+  PROCESS_SWITCH(JetCrossSectionEfficiency, processTruthMultFT0CvsRecoITS567,
+                 "truth multFT0C activity vs reconstructed PV-contributor ITS567 activity for one-to-one MC/reco collision associations", false);
 
   void processCrossSectionEfficiency(aod::JetMcCollisions::iterator const& mccollision,
                                      soa::SmallGroups<aod::JetCollisionsMCD> const& collisions,
@@ -292,7 +606,12 @@ struct JetCrossSectionEfficiency {
     }
     bool noSplitPass = (acceptSplitCollisions == NonSplitOnly) ? (collisions.size() == 1) : true;
 
-    bool passesTVX = false, passesNoTFB = false, passesNoITSROFB = false, passesNoSBP = false;
+    bool passesTVX = false;
+    bool passesNoTFB = false;
+    bool passesNoITSROFB = false;
+    bool passesNoSBP = false;
+    bool passesNoCollInTimeRangeStandard = false;
+    bool passesNoCollInRofStandard = false;
     if (hasRecoColl) {
       auto const& col = collisions.begin();
       auto evSel = col.eventSel();
@@ -300,24 +619,33 @@ struct JetCrossSectionEfficiency {
       passesNoTFB = (evSel & (1u << jetderiveddatautilities::JCollisionSel::selNoTimeFrameBorder)) != 0u;
       passesNoITSROFB = (evSel & (1u << jetderiveddatautilities::JCollisionSel::selNoITSROFrameBorder)) != 0u;
       passesNoSBP = (evSel & (1u << jetderiveddatautilities::JCollisionSel::selNoSameBunchPileup)) != 0u;
+      passesNoCollInTimeRangeStandard = (evSel & (1u << jetderiveddatautilities::JCollisionSel::selNoCollInTimeRangeStandard)) != 0u;
+      passesNoCollInRofStandard = (evSel & (1u << jetderiveddatautilities::JCollisionSel::selNoCollInRofStandard)) != 0u;
     }
 
     bool passesRct = applyRCT ? (mccollision.bc_as<aod::JBCs>().rct_raw() & rctMask) == 0 : true;
-    bool pass[kBinCRF_N + 1] = {false, true, passesRct, hasRecoColl, passesZvtxCutReco,
-                                hasRecoColl && noSplitPass, passesTVX,
-                                applyTFB ? passesNoTFB : true,
-                                applyROFB ? passesNoITSROFB : true,
-                                applySBP ? passesNoSBP : true};
+    std::vector<bool> pass = {true, passesRct, hasRecoColl, passesZvtxCutReco,
+                              hasRecoColl && noSplitPass, passesTVX,
+                              applyTFB ? passesNoTFB : true,
+                              applyROFB ? passesNoITSROFB : true};
+    if (applyNoCollInTimeRangeStandard) {
+      pass.push_back(passesNoCollInTimeRangeStandard);
+    }
+    if (applyNoCollInRofStandard) {
+      pass.push_back(passesNoCollInRofStandard);
+    }
+    if (!isSel8FullPbPb) {
+      pass.push_back(applySBP ? passesNoSBP : true);
+    }
 
-    // Unified weight handling: MB MC -> weight=1 (no-op), JJ MC -> per-event sigma fraction.
     float weight = mccollision.weight();
-
     int sMax = 0;
-    for (int s = kBinCRF_Inel; s <= kBinCRF_N; ++s) {
-      if (!pass[s])
+    for (size_t s = 0; s < pass.size(); ++s) {
+      if (!pass[s]) {
         break;
-      registry.fill(HIST("h_mccollisions_eventselection_collRecoFirst"), static_cast<double>(s), weight);
-      sMax = s;
+      }
+      registry.fill(HIST("h_mccollisions_eventselection_collRecoFirst"), static_cast<double>(s + 1), weight);
+      sMax = static_cast<int>(s + 1);
     }
     if (sMax == 0) {
       return;
@@ -334,7 +662,7 @@ struct JetCrossSectionEfficiency {
           !isAcceptedJet<aod::JetParticles>(jet)) {
         continue;
       }
-      for (int s = kBinCRF_Inel; s <= sMax; ++s) {
+      for (int s = 1; s <= sMax; ++s) {
         registry.fill(HIST("h2_jet_pt_part_eventselection_collRecoFirst"), jet.pt(), static_cast<double>(s), weight);
       }
     }
@@ -358,8 +686,11 @@ struct JetCrossSectionEfficiency {
     bool passesNoTFBTruth = truthBC.selection_bit(aod::evsel::kNoTimeFrameBorder);
     bool passesNoITSROFBTruth = truthBC.selection_bit(aod::evsel::kNoITSROFrameBorder);
 
-    auto sameBC = allMcCollisions.sliceBy(mcCollsPerBC, mccollision.bcId());
-    bool truthNoSBP = (sameBC.size() == 1);
+    bool truthNoSBP = true;
+    if (applySBP) {
+      auto sameBC = allMcCollisions.sliceBy(mcCollsPerBC, mccollision.bcId());
+      truthNoSBP = (sameBC.size() == 1);
+    }
 
     bool hasRecoColl = (collisions.size() >= 1);
     bool passesZvtxCutReco = false;
@@ -378,21 +709,64 @@ struct JetCrossSectionEfficiency {
     }
     bool noSplitPass = (acceptSplitCollisions == NonSplitOnly) ? (collisions.size() == 1) : true;
 
+    TruthPbPbSelections truthPbPbSelections;
+    if (isSel8FullPbPb) {
+      truthPbPbSelections = evaluateTruthPbPbSelections(mccollision, allMcCollisions);
+    }
+
     bool passesRct = applyRCT ? (truthBC.rct_raw() & rctMask) == 0 : true;
-    bool pass[kBinBBF_N + 1] = {false, true, passesRct, passesTVXTruth,
-                                applyTFB ? passesNoTFBTruth : true,
-                                applyROFB ? passesNoITSROFBTruth : true,
-                                applySBP ? truthNoSBP : true,
-                                hasRecoColl, passesZvtxCutReco, hasRecoColl && noSplitPass};
+    std::vector<bool> pass = {true, passesRct, passesTVXTruth,
+                              applyTFB ? passesNoTFBTruth : true,
+                              applyROFB ? passesNoITSROFBTruth : true};
+    if (applyNoCollInTimeRangeStandard) {
+      pass.push_back(truthPbPbSelections.valid && truthPbPbSelections.noCollInTimeRangeStandard);
+    }
+    if (applyNoCollInRofStandard) {
+      pass.push_back(truthPbPbSelections.valid && truthPbPbSelections.noCollInRofStandard);
+    }
+    if (!isSel8FullPbPb) {
+      pass.push_back(applySBP ? truthNoSBP : true);
+    }
+    pass.push_back(hasRecoColl);
+    pass.push_back(passesZvtxCutReco);
+    pass.push_back(hasRecoColl && noSplitPass);
 
     float weight = mccollision.weight();
 
+    int sMaxTimeRangeOnly = 0;
+    int sMaxRofOnly = 0;
+    if (isSel8FullPbPb) {
+      std::vector<bool> timeRangeOnlyPass = {true, passesRct, passesTVXTruth,
+                                             passesNoTFBTruth, passesNoITSROFBTruth,
+                                             truthPbPbSelections.valid && truthPbPbSelections.noCollInTimeRangeStandard,
+                                             hasRecoColl, passesZvtxCutReco, hasRecoColl && noSplitPass};
+      std::vector<bool> rofOnlyPass = {true, passesRct, passesTVXTruth,
+                                       passesNoTFBTruth, passesNoITSROFBTruth,
+                                       truthPbPbSelections.valid && truthPbPbSelections.noCollInRofStandard,
+                                       hasRecoColl, passesZvtxCutReco, hasRecoColl && noSplitPass};
+      for (size_t s = 0; s < timeRangeOnlyPass.size(); ++s) {
+        if (!timeRangeOnlyPass[s]) {
+          break;
+        }
+        registry.fill(HIST("h_mccollisions_eventselection_bcBitsFirst_timeRangeOnly_truth"), static_cast<double>(s + 1), weight);
+        sMaxTimeRangeOnly = static_cast<int>(s + 1);
+      }
+      for (size_t s = 0; s < rofOnlyPass.size(); ++s) {
+        if (!rofOnlyPass[s]) {
+          break;
+        }
+        registry.fill(HIST("h_mccollisions_eventselection_bcBitsFirst_rofOnly_truth"), static_cast<double>(s + 1), weight);
+        sMaxRofOnly = static_cast<int>(s + 1);
+      }
+    }
+
     int sMax = 0;
-    for (int s = kBinBBF_Inel; s <= kBinBBF_N; ++s) {
-      if (!pass[s])
+    for (size_t s = 0; s < pass.size(); ++s) {
+      if (!pass[s]) {
         break;
-      registry.fill(HIST("h_mccollisions_eventselection_bcBitsFirst"), static_cast<double>(s), weight);
-      sMax = s;
+      }
+      registry.fill(HIST("h_mccollisions_eventselection_bcBitsFirst"), static_cast<double>(s + 1), weight);
+      sMax = static_cast<int>(s + 1);
     }
     if (sMax == 0) {
       return;
@@ -409,8 +783,16 @@ struct JetCrossSectionEfficiency {
           !isAcceptedJet<aod::JetParticles>(jet)) {
         continue;
       }
-      for (int s = kBinBBF_Inel; s <= sMax; ++s) {
+      for (int s = 1; s <= sMax; ++s) {
         registry.fill(HIST("h2_jet_pt_part_eventselection_bcBitsFirst"), jet.pt(), static_cast<double>(s), weight);
+      }
+      if (isSel8FullPbPb) {
+        for (int s = 1; s <= sMaxTimeRangeOnly; ++s) {
+          registry.fill(HIST("h2_jet_pt_part_eventselection_bcBitsFirst_timeRangeOnly_truth"), jet.pt(), static_cast<double>(s), weight);
+        }
+        for (int s = 1; s <= sMaxRofOnly; ++s) {
+          registry.fill(HIST("h2_jet_pt_part_eventselection_bcBitsFirst_rofOnly_truth"), jet.pt(), static_cast<double>(s), weight);
+        }
       }
     }
   }
