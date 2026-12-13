@@ -12,7 +12,7 @@
 /// \file photonBuilder.h
 /// \brief photon (PCM) builder
 ///
-/// Default selection values for the mandatory cuts (dauTpcNSigmaElAbsMax, keepDaughtersWithoutTpc)
+/// Default selection values for the mandatory cuts (dauTpcNSigmaEl, keepDaughtersWithoutTpc)
 /// are taken from the PCM branch of EventFiltering/PWGEM/EMPhotonFilter.cxx (isSelectedSecondary()
 /// and the min_pt_pcm_photon cut in runFilter()): both V0 daughters must have |TPC nSigma_e| < 3.5
 /// whenever a TPC signal is available, and a daughter without TPC is not rejected. Note that
@@ -40,6 +40,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -62,17 +64,25 @@ struct ConfPhotonFilters : o2::framework::ConfigurableGroup {
 
 // selection bits for photons (PCM)
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
-#define PHOTON_DEFAULT_BITS                                                                                                                                                                  \
-  o2::framework::Configurable<bool> passThrough{"passThrough", false, "If true, all photons are passed through. Bits for all selections are stored."};                                       \
-  o2::framework::Configurable<std::vector<float>> cosPaMin{"cosPaMin", {-1.f}, "Minimum cosine of pointing angle (not used by EMPhotonFilter, default is permissive)"};                      \
-  o2::framework::Configurable<std::vector<float>> dcaToPvXYAbsMax{"dcaToPvXYAbsMax", {1e10f}, "Maximum |DCAxy| of the photon (V0) to the PV (cm)"};                                          \
-  o2::framework::Configurable<std::vector<float>> dcaToPvZAbsMax{"dcaToPvZAbsMax", {1e10f}, "Maximum |DCAz| of the photon (V0) to the PV (cm)"};                                             \
-  o2::framework::Configurable<std::vector<float>> chi2NdfMax{"chi2NdfMax", {1e10f}, "Maximum chi2/NDF of the KF conversion vertex"};                                                         \
-  o2::framework::Configurable<std::vector<float>> v0RadiusMin{"v0RadiusMin", {0.f}, "Minimum transverse radius of the conversion point (cm)"};                                               \
-  o2::framework::Configurable<std::vector<float>> v0RadiusMax{"v0RadiusMax", {1e10f}, "Maximum transverse radius of the conversion point (cm)"};                                             \
-  o2::framework::Configurable<std::vector<float>> dauAbsEtaMax{"dauAbsEtaMax", {0.9f}, "Maximum |eta| for daughter tracks (matches EMPhotonFilter maxeta_v0, though unused there)"};         \
-  o2::framework::Configurable<std::vector<float>> dauTpcNSigmaElAbsMax{"dauTpcNSigmaElAbsMax", {3.5f}, "Maximum |TPC nSigma_e| for V0 daughters (from EMPhotonFilter isSelectedSecondary)"}; \
-  o2::framework::Configurable<bool> keepDaughtersWithoutTpc{"keepDaughtersWithoutTpc", true, "If true, a daughter without a TPC signal is not rejected by the TPC electron PID cut (matches EMPhotonFilter behaviour)"};
+#define PHOTON_DEFAULT_BITS                                                                                                                                                                                                                                                                                   \
+  o2::framework::Configurable<bool> passThrough{"passThrough", false, "If true, all photons are passed through. Bits for all selections are stored."};                                                                                                                                                        \
+  o2::framework::Configurable<std::vector<float>> cosPaMin{"cosPaMin", {-1.f}, "Minimum cosine of pointing angle (not used by EMPhotonFilter, default is permissive)"};                                                                                                                                       \
+  o2::framework::Configurable<std::vector<float>> dcaToPvXYAbsMax{"dcaToPvXYAbsMax", {1e10f}, "Maximum |DCAxy| of the photon (V0) to the PV (cm)"};                                                                                                                                                           \
+  o2::framework::Configurable<std::vector<float>> dcaToPvZAbsMax{"dcaToPvZAbsMax", {1e10f}, "Maximum |DCAz| of the photon (V0) to the PV (cm)"};                                                                                                                                                              \
+  o2::framework::Configurable<std::vector<float>> chi2NdfMax{"chi2NdfMax", {1e10f}, "Maximum chi2/NDF of the KF conversion vertex"};                                                                                                                                                                          \
+  o2::framework::Configurable<std::vector<float>> v0RadiusMin{"v0RadiusMin", {0.f}, "Minimum transverse radius of the conversion point (cm)"};                                                                                                                                                                \
+  o2::framework::Configurable<std::vector<float>> v0RadiusMax{"v0RadiusMax", {1e10f}, "Maximum transverse radius of the conversion point (cm)"};                                                                                                                                                              \
+  o2::framework::Configurable<std::vector<float>> dauAbsEtaMax{"dauAbsEtaMax", {0.9f}, "Maximum |eta| for daughter tracks (matches EMPhotonFilter maxeta_v0, though unused there)"};                                                                                                                          \
+  o2::framework::Configurable<std::vector<std::string>> dauTpcNSigmaEl{"dauTpcNSigmaEl", {"-3.5;3.5"}, "Ranges LowerLimit;UpperLimit for TPC nSigma_e of V0 daughters; either bound may be omitted (default from EMPhotonFilter isSelectedSecondary)"};                                                       \
+  o2::framework::Configurable<bool> keepDaughtersWithoutTpc{"keepDaughtersWithoutTpc", true, "If true, a daughter without a TPC signal is not rejected by the TPC electron PID cut (matches EMPhotonFilter behaviour)"};                                                                                      \
+  o2::framework::Configurable<std::vector<float>> armenterosQtMax{"armenterosQtMax", {}, "Armenteros-Podolanski ellipse (alpha/armenterosAlphaMax)^2 + (qT/armenterosQtMax)^2 < 1: maximum qT (GeV/c) at alpha = 0 (PWGEM V0PhotonCut kAP, default there 0.01). Empty: cut off"};                             \
+  o2::framework::Configurable<float> armenterosAlphaMax{"armenterosAlphaMax", 0.95f, "Armenteros-Podolanski ellipse: maximum |alpha| (PWGEM default 0.95), only used if armenterosQtMax is set"};                                                                                                             \
+  o2::framework::Configurable<std::vector<float>> pcaMax{"pcaMax", {}, "Maximum distance of closest approach between the two legs (cm) (PWGEM V0PhotonCut kPCA, default there 1.5). Empty: cut off"};                                                                                                         \
+  o2::framework::Configurable<std::vector<float>> rzLineMarginMax{"rzLineMarginMax", {}, "RZ-line cut: reject conversions with |vz|*tan(theta(rzLineEtaMax)) - R_xy above this margin (cm), i.e. outside the eta acceptance in the RZ plane (PWGEM V0PhotonCut kRZLine, margin 7 cm there). Empty: cut off"}; \
+  o2::framework::Configurable<float> rzLineEtaMax{"rzLineEtaMax", 0.8f, "RZ-line cut: pseudorapidity defining the acceptance line (PWGEM uses the photon eta max, default 0.8), only used if rzLineMarginMax is set"};                                                                                        \
+  o2::framework::Configurable<std::vector<float>> dauTpcClsMin{"dauTpcClsMin", {}, "Minimum TPC found clusters of the V0 daughters, applied to daughters with TPC only. Empty: cut off"};                                                                                                                     \
+  o2::framework::Configurable<std::vector<float>> dauTpcCrossedRowsMin{"dauTpcCrossedRowsMin", {}, "Minimum TPC crossed rows of the V0 daughters, applied to daughters with TPC only (PWGEM default 40). Empty: cut off"};                                                                                    \
+  o2::framework::Configurable<std::vector<float>> dauTpcChi2Max{"dauTpcChi2Max", {}, "Maximum TPC chi2/cluster of the V0 daughters, applied to daughters with TPC only (PWGEM default 4). Empty: cut off"};
 
 struct ConfPhotonBits : o2::framework::ConfigurableGroup {
   std::string prefix = std::string("PhotonBits");
@@ -101,15 +111,21 @@ using ConfPhotonSelection1 = ConfPhotonSelection<PrefixPhotonSelection1>;
 
 /// The different selections for photons (PCM)
 enum PhotonSels {
-  kCosPaMin,          ///< Min. CPA (cosine pointing angle) of the conversion to the PV
-  kDcaToPvXYAbsMax,   ///< Max. |DCAxy| of the photon to the PV
-  kDcaToPvZAbsMax,    ///< Max. |DCAz| of the photon to the PV
-  kChi2NdfMax,        ///< Max. chi2/NDF of the KF conversion vertex
-  kV0RadiusMin,       ///< Min. transverse radius of the conversion point
-  kV0RadiusMax,       ///< Max. transverse radius of the conversion point
-  kDauAbsEtaMax,      ///< Max. absolute pseudorapidity of the daughters
-  kPosDauTpcNSigmaEl, ///< TPC electron PID for positive daughter
-  kNegDauTpcNSigmaEl, ///< TPC electron PID for negative daughter
+  kCosPaMin,             ///< Min. CPA (cosine pointing angle) of the conversion to the PV
+  kDcaToPvXYAbsMax,      ///< Max. |DCAxy| of the photon to the PV
+  kDcaToPvZAbsMax,       ///< Max. |DCAz| of the photon to the PV
+  kChi2NdfMax,           ///< Max. chi2/NDF of the KF conversion vertex
+  kV0RadiusMin,          ///< Min. transverse radius of the conversion point
+  kV0RadiusMax,          ///< Max. transverse radius of the conversion point
+  kDauAbsEtaMax,         ///< Max. absolute pseudorapidity of the daughters
+  kPosDauTpcNSigmaEl,    ///< TPC electron PID for positive daughter
+  kNegDauTpcNSigmaEl,    ///< TPC electron PID for negative daughter
+  kArmenterosQtMax,      ///< Armenteros-Podolanski ellipse (qT limit scaled by alpha)
+  kPcaMax,               ///< Max. distance of closest approach between the legs
+  kRzLineMarginMax,      ///< Conversion point inside the eta acceptance in the RZ plane
+  kDauTpcCrossedRowsMin, ///< Min. TPC crossed rows of the daughters (with TPC)
+  kDauTpcChi2Max,        ///< Max. TPC chi2/cluster of the daughters (with TPC)
+  kDauTpcClsMin,         ///< Min. TPC found clusters of the daughters (with TPC)
   kPhotonSelsMax
 };
 
@@ -125,6 +141,12 @@ const std::unordered_map<PhotonSels, std::string> photonSelectionNames = {
   {kDauAbsEtaMax, "Max. absolute pseudorapidity of daughters"},
   {kPosDauTpcNSigmaEl, "TPC electron PID for positive daughter"},
   {kNegDauTpcNSigmaEl, "TPC electron PID for negative daughter"},
+  {kArmenterosQtMax, "Armenteros-Podolanski ellipse (max. qT)"},
+  {kPcaMax, "Max. DCA between legs"},
+  {kRzLineMarginMax, "RZ-line margin"},
+  {kDauTpcCrossedRowsMin, "Min. TPC crossed rows of daughters"},
+  {kDauTpcChi2Max, "Max. TPC chi2/cluster of daughters"},
+  {kDauTpcClsMin, "Min. TPC found clusters of daughters"},
 };
 
 // enum for all photon (pre)filters (loose pre-selection, applied before quality/PID cuts)
@@ -179,10 +201,24 @@ class PhotonSelection : public baseselection::BaseSelection<float, datatypes::Ph
     this->addSelection(kV0RadiusMin, photonSelectionNames.at(kV0RadiusMin), config.v0RadiusMin.value, limits::kLowerLimit, true, true, false);
     this->addSelection(kV0RadiusMax, photonSelectionNames.at(kV0RadiusMax), config.v0RadiusMax.value, limits::kUpperLimit, true, true, false);
     this->addSelection(kDauAbsEtaMax, photonSelectionNames.at(kDauAbsEtaMax), config.dauAbsEtaMax.value, limits::kAbsUpperLimit, true, true, false);
-    this->addSelection(kPosDauTpcNSigmaEl, photonSelectionNames.at(kPosDauTpcNSigmaEl), config.dauTpcNSigmaElAbsMax.value, limits::kAbsUpperLimit, true, true, false);
+    this->addSelection(kPosDauTpcNSigmaEl, photonSelectionNames.at(kPosDauTpcNSigmaEl), config.dauTpcNSigmaEl.value, true, true, false, limits::kInsideRange);
     this->addComments(kPosDauTpcNSigmaEl, "keepDaughtersWithoutTpc = " + std::to_string(mKeepDaughtersWithoutTpc));
-    this->addSelection(kNegDauTpcNSigmaEl, photonSelectionNames.at(kNegDauTpcNSigmaEl), config.dauTpcNSigmaElAbsMax.value, limits::kAbsUpperLimit, true, true, false);
+    this->addSelection(kNegDauTpcNSigmaEl, photonSelectionNames.at(kNegDauTpcNSigmaEl), config.dauTpcNSigmaEl.value, true, true, false, limits::kInsideRange);
     this->addComments(kNegDauTpcNSigmaEl, "keepDaughtersWithoutTpc = " + std::to_string(mKeepDaughtersWithoutTpc));
+
+    mArmenterosAlphaMax = config.armenterosAlphaMax.value;
+    if (!config.armenterosQtMax.value.empty() && mArmenterosAlphaMax <= 0.f) {
+      LOG(fatal) << "armenterosAlphaMax has to be > 0, got " << mArmenterosAlphaMax;
+    }
+    this->addSelection(kArmenterosQtMax, photonSelectionNames.at(kArmenterosQtMax), config.armenterosQtMax.value, limits::kUpperLimit, true, true, false);
+    this->addComments(kArmenterosQtMax, "armenterosAlphaMax = " + std::to_string(mArmenterosAlphaMax));
+    this->addSelection(kPcaMax, photonSelectionNames.at(kPcaMax), config.pcaMax.value, limits::kUpperLimit, true, true, false);
+    mRzLineTanTheta = std::tan(2.f * std::atan(std::exp(-config.rzLineEtaMax.value)));
+    this->addSelection(kRzLineMarginMax, photonSelectionNames.at(kRzLineMarginMax), config.rzLineMarginMax.value, limits::kUpperLimit, true, true, false);
+    this->addComments(kRzLineMarginMax, "rzLineEtaMax = " + std::to_string(config.rzLineEtaMax.value));
+    this->addSelection(kDauTpcCrossedRowsMin, photonSelectionNames.at(kDauTpcCrossedRowsMin), config.dauTpcCrossedRowsMin.value, limits::kLowerLimit, true, true, false);
+    this->addSelection(kDauTpcChi2Max, photonSelectionNames.at(kDauTpcChi2Max), config.dauTpcChi2Max.value, limits::kUpperLimit, true, true, false);
+    this->addSelection(kDauTpcClsMin, photonSelectionNames.at(kDauTpcClsMin), config.dauTpcClsMin.value, limits::kLowerLimit, true, true, false);
 
     this->setupSelectionHistogram<SelectionHistName>(registry);
     this->template setupFilterHistogram<FilterHistName>(
@@ -217,20 +253,58 @@ class PhotonSelection : public baseselection::BaseSelection<float, datatypes::Ph
 
     // TPC electron PID: evaluate only when a TPC signal is available, matching
     // EMPhotonFilter::isSelectedSecondary(), which never rejects a daughter without TPC.
-    // If keepDaughtersWithoutTpc is false, feed a value that fails every limit instead of
-    // skipping evaluation entirely, so this (always mandatory) cut correctly rejects the
-    // candidate instead of silently letting it through
+    // Without TPC, feed a value that passes (keepDaughtersWithoutTpc) or fails every range instead
+    // of skipping evaluation entirely, so this (always mandatory) cut cannot silently let the
+    // candidate through. Pass: a value inside all ranges (0 is not, for an asymmetric range such
+    // as "0.5;4"). Fail: NaN, since any comparison with NaN is false -- unlike max(), it also
+    // fails a range with an open upper bound (e.g. "-3;")
     auto evaluateDaughterTpcEl = [this](PhotonSels bit, bool hasTpc, float tpcNSigmaEl) {
       if (hasTpc) {
         this->evaluateObservable(bit, tpcNSigmaEl);
       } else if (mKeepDaughtersWithoutTpc) {
-        this->evaluateObservable(bit, 0.f);
+        this->evaluateObservable(bit, this->getValueInsideAllRanges(bit));
       } else {
-        this->evaluateObservable(bit, std::numeric_limits<float>::max());
+        this->evaluateObservable(bit, std::numeric_limits<float>::quiet_NaN());
       }
     };
     evaluateDaughterTpcEl(kPosDauTpcNSigmaEl, posDaughter.hasTPC(), posDaughter.tpcNSigmaEl());
     evaluateDaughterTpcEl(kNegDauTpcNSigmaEl, negDaughter.hasTPC(), negDaughter.tpcNSigmaEl());
+
+    // Armenteros-Podolanski ellipse (alpha/alphaMax)^2 + (qT/qTMax)^2 < 1, rewritten as a single
+    // observable compared against the configured qTMax values: qT / sqrt(1 - (alpha/alphaMax)^2) < qTMax.
+    // Outside |alpha| < alphaMax no qTMax can pass, so feed max() (fails every finite upper limit)
+    const float alphaRatio = photon.alpha() / mArmenterosAlphaMax;
+    const float apScale = 1.f - alphaRatio * alphaRatio;
+    this->evaluateObservable(kArmenterosQtMax, apScale > 0.f ? photon.qtarm() / std::sqrt(apScale) : std::numeric_limits<float>::max());
+
+    this->evaluateObservable(kPcaMax, photon.pca());
+
+    // PWGEM kRZLine passes if R_xy > |vz| * tan(theta) - margin, i.e. if |vz| * tan(theta) - R_xy < margin
+    this->evaluateObservable(kRzLineMarginMax, std::fabs(photon.vz()) * mRzLineTanTheta - photon.v0radius());
+
+    // leg TPC track-quality cuts, as in PWGEM V0PhotonCut: applied to the worst leg among those with TPC
+    // (legs can be ITS-only). A leg without TPC is skipped only if keepDaughtersWithoutTpc is set;
+    // otherwise feed NaN, which fails every limit -- same convention as the TPC electron PID above.
+    // If no leg has TPC (and they are kept), feed a value that passes: max() for the lower limits on
+    // crossed rows and found clusters, lowest() for the upper limit on chi2
+    float tpcCrossedRowsMin = std::numeric_limits<float>::max();
+    float tpcChi2Max = std::numeric_limits<float>::lowest();
+    float tpcClsMin = std::numeric_limits<float>::max();
+    for (auto const& daughter : {posDaughter, negDaughter}) {
+      if (daughter.hasTPC()) {
+        tpcCrossedRowsMin = std::min(tpcCrossedRowsMin, static_cast<float>(daughter.tpcNClsCrossedRows()));
+        tpcChi2Max = std::max(tpcChi2Max, daughter.tpcChi2NCl());
+        tpcClsMin = std::min(tpcClsMin, static_cast<float>(daughter.tpcNClsFound()));
+      } else if (!mKeepDaughtersWithoutTpc) {
+        tpcCrossedRowsMin = std::numeric_limits<float>::quiet_NaN();
+        tpcChi2Max = std::numeric_limits<float>::quiet_NaN();
+        tpcClsMin = std::numeric_limits<float>::quiet_NaN();
+        break;
+      }
+    }
+    this->evaluateObservable(kDauTpcCrossedRowsMin, tpcCrossedRowsMin);
+    this->evaluateObservable(kDauTpcChi2Max, tpcChi2Max);
+    this->evaluateObservable(kDauTpcClsMin, tpcClsMin);
 
     this->assembleBitmask<SelectionHistName>();
   }
@@ -285,6 +359,8 @@ class PhotonSelection : public baseselection::BaseSelection<float, datatypes::Ph
   float mMGammaAbsMax = 1e10f;
 
   bool mKeepDaughtersWithoutTpc = true;
+  float mArmenterosAlphaMax = 0.95f;
+  float mRzLineTanTheta = 1.f;
 };
 
 struct PhotonBuilderProducts : o2::framework::ProducesGroup {
@@ -304,9 +380,11 @@ struct ConfPhotonTables : o2::framework::ConfigurableGroup {
 
 /// \brief Builder for PCM photons (V0PhotonsKF + V0Legs, from PWGEM/PhotonMeson)
 ///
-/// Unlike the strangeness V0 builder, daughter tracks are not indexed into FTracks: the
-/// conversion legs (V0Legs) carry a reduced set of columns and are not meant to be paired
-/// individually in femtoscopy, so only photon-level kinematics plus daughter PID/quality
+/// Unlike the strangeness V0 builder, daughter (conversion electron) tracks are, for now, not
+/// indexed into FTracks: the legs (V0Legs) are TPC-only tracks, so they cannot be confused for
+/// (i.e. share hits with/be the same reconstructed object as) a global track the way two V0
+/// daughters or a track and a V0 daughter can -- there is no detector-overlap effect for close
+/// pair rejection to correct for. Only photon-level kinematics plus daughter PID/quality
 /// diagnostics (FPhotonExtras) are stored.
 class PhotonBuilder
 {
@@ -353,45 +431,31 @@ class PhotonBuilder
       if (!mPhotonSelection.passesAllRequiredSelections()) {
         continue;
       }
-
       collisionBuilder.template fillCollision<system>(collisionProducts, col);
+      this->fillPhoton(collisionBuilder, photonProducts, photon, v0legs);
+    }
+  }
 
-      if (mProducePhotons) {
-        photonProducts.producedPhotons(collisionBuilder.collisionIndex(),
-                                       photon.pt(),
-                                       photon.eta(),
-                                       photon.phi());
+  /// tracks: the full (not sliced) track table joined with McTrackLabels, the legs are matched to the generated
+  /// particles through the track they were built from
+  template <modes::System system, typename T1, typename T2, typename T3, typename T4, typename T5, typename T6, typename T7, typename T8, typename T9, typename T10>
+  void fillMcPhotons(T1 const& col, T2& collisionBuilder, T3& collisionProducts, T4 const& mcCols, T5& photonProducts, T6 const& photons, T7 const& v0legs,
+                     T8 const& tracks, T9 const& mcParticles, auto& mcBuilder, T10& mcProducts)
+  {
+    if (!mFillAnyTable) {
+      return;
+    }
+    for (const auto& photon : photons) {
+      if (!mPhotonSelection.checkFilters(photon)) {
+        continue;
       }
-      if (mProduceLitePhotons) {
-        photonProducts.producedLitePhotons(collisionBuilder.collisionIndex(),
-                                           o2::aod::femtobase::lite::binUnsignedPt(photon.pt()),
-                                           o2::aod::femtobase::lite::binEta(photon.eta()),
-                                           o2::aod::femtobase::lite::binPhi(photon.phi()));
+      mPhotonSelection.applySelections(photon, v0legs);
+      if (!mPhotonSelection.passesAllRequiredSelections()) {
+        continue;
       }
-      if (mProducePhotonMasks) {
-        photonProducts.producedPhotonMasks(mPhotonSelection.getBitmask());
-      }
-      if (mProducePhotonExtras) {
-        auto posDaughter = photon.template posTrack_as<T6>();
-        auto negDaughter = photon.template negTrack_as<T6>();
-        photonProducts.producedPhotonExtras(
-          photon.cospa(),
-          photon.dcaXYtopv(),
-          photon.dcaZtopv(),
-          photon.chiSquareNDF(),
-          photon.v0radius(),
-          posDaughter.pt(),
-          negDaughter.pt(),
-          posDaughter.tpcInnerParam(),
-          negDaughter.tpcInnerParam(),
-          posDaughter.tpcSignal(),
-          negDaughter.tpcSignal(),
-          posDaughter.tpcNSigmaEl(),
-          negDaughter.tpcNSigmaEl(),
-          photon.vx(),
-          photon.vy(),
-          photon.vz());
-      }
+      collisionBuilder.template fillMcCollision<system>(collisionProducts, col, mcCols, mcProducts, mcBuilder);
+      this->fillPhoton(collisionBuilder, photonProducts, photon, v0legs);
+      mcBuilder.template fillMcPhotonWithLabel<system>(photon, v0legs, tracks, mcParticles, mcCols, mcProducts);
     }
   }
 
@@ -399,6 +463,58 @@ class PhotonBuilder
   [[nodiscard]] bool isPassThrough() const { return mPhotonSelection.isPassThrough(); }
 
  private:
+  template <typename T1, typename T2, typename T3, typename T4>
+  void fillPhoton(T1& collisionBuilder, T2& photonProducts, T3 const& photon, T4 const& /*v0legs*/)
+  {
+    if (mProducePhotons) {
+      photonProducts.producedPhotons(collisionBuilder.collisionIndex(),
+                                     photon.pt(),
+                                     photon.eta(),
+                                     photon.phi());
+    }
+    if (mProduceLitePhotons) {
+      photonProducts.producedLitePhotons(collisionBuilder.collisionIndex(),
+                                         o2::aod::femtobase::lite::binUnsignedPt(photon.pt()),
+                                         o2::aod::femtobase::lite::binEta(photon.eta()),
+                                         o2::aod::femtobase::lite::binPhi(photon.phi()));
+    }
+    if (mProducePhotonMasks) {
+      photonProducts.producedPhotonMasks(mPhotonSelection.getBitmask());
+    }
+    if (mProducePhotonExtras) {
+      auto posDaughter = photon.template posTrack_as<T4>();
+      auto negDaughter = photon.template negTrack_as<T4>();
+      photonProducts.producedPhotonExtras(
+        photon.cospa(),
+        photon.dcaXYtopv(),
+        photon.dcaZtopv(),
+        photon.chiSquareNDF(),
+        photon.v0radius(),
+        posDaughter.pt(),
+        negDaughter.pt(),
+        posDaughter.tpcInnerParam(),
+        negDaughter.tpcInnerParam(),
+        posDaughter.tpcSignal(),
+        negDaughter.tpcSignal(),
+        posDaughter.tpcNSigmaEl(),
+        negDaughter.tpcNSigmaEl(),
+        photon.vx(),
+        photon.vy(),
+        photon.vz(),
+        photon.alpha(),
+        photon.qtarm(),
+        photon.pca(),
+        static_cast<int16_t>(posDaughter.tpcNClsCrossedRows()),
+        static_cast<int16_t>(negDaughter.tpcNClsCrossedRows()),
+        static_cast<int16_t>(posDaughter.tpcNClsFound()),
+        static_cast<int16_t>(negDaughter.tpcNClsFound()),
+        posDaughter.tpcChi2NCl(),
+        negDaughter.tpcChi2NCl(),
+        posDaughter.itsClusterMap(),
+        negDaughter.itsClusterMap());
+    }
+  }
+
   PhotonSelection<PhotonSelHistName, PhotonFilterHistName> mPhotonSelection;
   bool mFillAnyTable = false;
   bool mProducePhotons = false;

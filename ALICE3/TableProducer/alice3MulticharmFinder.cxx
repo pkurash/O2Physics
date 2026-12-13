@@ -98,7 +98,8 @@ struct Alice3MulticharmFinder {
   } cfgFitter;
 
   Configurable<float> cfgMagneticField{"cfgMagneticField", 20.0f, "Magnetic field (in kilogauss) if value not found from geo provider"};
-  Configurable<bool> doDCAplots{"doDCAplots", true, "do daughter prong DCA plots for D mesons"};
+  Configurable<bool> doDCAplots{"doDCAplots", true, "do daughter prong DCA plots for hf daughters"};
+  Configurable<bool> do3dHistQa{"do3dHistQa", true, "Book and fill the 3D QA histograms (h3dMassXiCC)"};
   Configurable<bool> mcSameMotherCheck{"mcSameMotherCheck", true, "check if tracks come from the same MC mother"};
 
   struct : ConfigurableGroup {
@@ -239,20 +240,15 @@ struct Alice3MulticharmFinder {
   Partition<aod::McParticles> trueXiC = aod::mcparticle::pdgCode == static_cast<int>(o2::constants::physics::kXiCPlus);
   Partition<aod::McParticles> trueXiCC = aod::mcparticle::pdgCode == static_cast<int>(o2::constants::physics::kXiCCPlusPlus);
 
-  const float picMinConstDCAxy = selFlags.applyPicMinDCAxy ? selVals.picMinConstDCAxy : 0;
-  const float picMinPtDepDCAxy = selFlags.applyPicMinDCAxy ? selVals.picMinPtDepDCAxy : 0;
-  const float picMinConstDCAz = selFlags.applyPicMinDCAz ? selVals.picMinConstDCAz : 0;
-  const float picMinPtDepDCAz = selFlags.applyPicMinDCAz ? selVals.picMinPtDepDCAz : 0;
-  const float piccMinConstDCAxy = selFlags.applyPiccMinDCAxy ? selVals.piccMinConstDCAxy : 0;
-  const float piccMinPtDepDCAxy = selFlags.applyPiccMinDCAxy ? selVals.piccMinPtDepDCAxy : 0;
-  const float piccMinConstDCAz = selFlags.applyPiccMinDCAz ? selVals.piccMinConstDCAz : 0;
-  const float piccMinPtDepDCAz = selFlags.applyPiccMinDCAz ? selVals.piccMinPtDepDCAz : 0;
-
   Partition<Alice3Tracks> picTracks =
-    ((aod::a3DecayMap::decayMap & TrackSelectionPic) == TrackSelectionPic) && aod::track::signed1Pt > 0.0f && nabs(aod::track::dcaXY) > picMinConstDCAxy + picMinPtDepDCAxy* nabs(aod::track::signed1Pt) && nabs(aod::track::dcaZ) > picMinConstDCAz + picMinPtDepDCAz* nabs(aod::track::signed1Pt);
+    ((aod::a3DecayMap::decayMap & TrackSelectionPic) == TrackSelectionPic) && aod::track::signed1Pt > 0.0f &&
+    ifnode(selFlags.applyPicMinDCAxy.node() == true, nabs(aod::track::dcaXY) > selVals.picMinConstDCAxy + selVals.picMinPtDepDCAxy * nabs(aod::track::signed1Pt), true) &&
+    ifnode(selFlags.applyPicMinDCAz.node() == true, nabs(aod::track::dcaZ) > selVals.picMinConstDCAz + selVals.picMinPtDepDCAz * nabs(aod::track::signed1Pt), true);
 
   Partition<Alice3Tracks> piccTracks =
-    ((aod::a3DecayMap::decayMap & TrackSelectionPicc) == TrackSelectionPicc) && aod::track::signed1Pt > 0.0f && nabs(aod::track::dcaXY) > piccMinConstDCAxy + piccMinPtDepDCAxy* nabs(aod::track::signed1Pt) && nabs(aod::track::dcaZ) > piccMinConstDCAz + piccMinPtDepDCAz* nabs(aod::track::signed1Pt);
+    ((aod::a3DecayMap::decayMap & TrackSelectionPicc) == TrackSelectionPicc) && aod::track::signed1Pt > 0.0f &&
+    ifnode(selFlags.applyPiccMinDCAxy.node() == true, nabs(aod::track::dcaXY) > selVals.piccMinConstDCAxy + selVals.piccMinPtDepDCAxy * nabs(aod::track::signed1Pt), true) &&
+    ifnode(selFlags.applyPiccMinDCAz.node() == true, nabs(aod::track::dcaZ) > selVals.piccMinConstDCAz + selVals.piccMinPtDepDCAz * nabs(aod::track::signed1Pt), true);
 
   // Helper structs to pass candidate information
   struct {
@@ -591,7 +587,9 @@ struct Alice3MulticharmFinder {
 
     insertHist("hEtaXiCC", "hEtaXiCC", kTH1D, {{axisEta}});
     insertHist("hPtXiCC", "hPtXiCC", kTH1D, {{axisPt}});
-    insertHist("h3dMassXiCC", "h3dMassXiCC", kTH3D, {{axisPt, axisEta, axisXiCCMass}});
+    if (do3dHistQa) {
+      insertHist("h3dMassXiCC", "h3dMassXiCC", kTH3D, {{axisPt, axisEta, axisXiCCMass}});
+    }
 
     insertHist("hDCAXiCDaughters", "hDCAXiCDaughters", kTH1D, {{axisDCAXiCDaughters}});
     insertHist("hDCAXiCCDaughters", "hDCAXiCCDaughters", kTH1D, {{axisDCAXiCCDaughters}});
@@ -864,7 +862,9 @@ struct Alice3MulticharmFinder {
           hist<TH1>("hMassXiCC")->Fill(thisXiccCandidate.mass);
           hist<TH1>("hPtXiCC")->Fill(thisXiccCandidate.pt);
           hist<TH1>("hEtaXiCC")->Fill(thisXiccCandidate.eta);
-          hist<TH3>("h3dMassXiCC")->Fill(thisXiccCandidate.pt, thisXiccCandidate.eta, thisXiccCandidate.mass);
+          if (do3dHistQa) {
+            hist<TH3>("h3dMassXiCC")->Fill(thisXiccCandidate.pt, thisXiccCandidate.eta, thisXiccCandidate.mass);
+          }
 
           hist<TH1>("hPi1cDCAxy")->Fill(std::abs(pi1c.dcaXY() * ToMicrons));
           hist<TH1>("hPi1cDCAz")->Fill(std::abs(pi1c.dcaZ() * ToMicrons));

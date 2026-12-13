@@ -120,7 +120,8 @@ enum DecayChannel { DplusToPiKPi = 0,
                     LcToPiKP,
                     XicToPKPi,
                     XicToPiKP,
-                    Xic0ToXiPi
+                    Xic0ToXiPi,
+                    DstarToD0Pi
 };
 
 enum RunMode {
@@ -144,6 +145,7 @@ struct HfTaskFlowCharmHadrons {
   Configurable<float> centralityMax{"centralityMax", 100., "Maximum centrality accepted in SP/EP computation (not applied in resolution process)"};
   Configurable<bool> storeEP{"storeEP", false, "Flag to store EP-related axis"};
   Configurable<bool> storeMl{"storeMl", false, "Flag to store ML scores"};
+  Configurable<bool> storeNumPvContr{"storeNumPvContr", true, "Flag to store the number of PV contributors axis"};
   Configurable<bool> storeSPQVec{"storeSPQVec", true, "Flag to store the Q-vectors for SP"};
   Configurable<bool> storeRedQVec{"storeRedQVec", false, "Flag to store reduced Q-vectors for ESE"};
   Configurable<bool> useRedQVecDaugsSubtr{"useRedQVecDaugsSubtr", true, "Flag to subtract daughter tracks from reduced Q-vectors for ESE"};
@@ -165,7 +167,7 @@ struct HfTaskFlowCharmHadrons {
   Configurable<std::string> ccdbResoHistPath{"ccdbResoHistPath", "", "path to the resolution histogram in the ccdb"};
   Configurable<bool> useOnlineResoCorrection{"useOnlineResoCorrection", false, "True to fill candidate histograms with SP / R"};
   Configurable<std::string> resoTripletPath{"resoTripletPath", "FT0c_FV0a_TPCtot", "Detector resolution triplet for online correction"};
-  Configurable<std::vector<int>> classMl{"classMl", {0, 2}, "Indexes of BDT scores to be stored. Two indexes max."};
+  Configurable<std::vector<int>> classMl{"classMl", {0, 2}, "Indexes of BDT scores to be stored. Three indexes max."};
 
   EventPlaneHelper epHelper;
   HfEventSelection hfEvSel; // event selection and monitoring
@@ -182,14 +184,16 @@ struct HfTaskFlowCharmHadrons {
   using CandXic0Data = soa::Filtered<soa::Join<aod::HfCandToXiPiKf, aod::HfSelToXiPiKf>>;
   using CandXic0DataWMl = soa::Filtered<soa::Join<aod::HfCandToXiPiKf, aod::HfSelToXiPiKf, aod::HfMlToXiPi>>;
   using CandD0DataWMl = soa::Filtered<soa::Join<aod::HfCand2Prong, aod::HfSelD0, aod::HfMlD0>>;
-  using CollsWithSPQvecs = soa::Join<aod::Collisions, o2::aod::BCsWithTimestamps, aod::EvSels, aod::PVMults, aod::QvectorFT0Cs, aod::QvectorFT0As, aod::QvectorFT0Ms, aod::QvectorFV0As, aod::QvectorBPoss, aod::QvectorBNegs, aod::QvectorBTots, aod::CentFV0As, aod::CentFT0Ms, aod::CentFT0As, aod::CentFT0Cs, aod::CentFT0CVariant2s>;
-  using CollsWithEsEQvecs = soa::Join<aod::Collisions, o2::aod::BCsWithTimestamps, aod::EvSels, aod::PVMults, aod::EseQvecPercs, aod::CentFV0As, aod::CentFT0Ms, aod::CentFT0As, aod::CentFT0Cs, aod::CentFT0CVariant2s>;
-  using CollsWithSPEsEQvecs = soa::Join<aod::Collisions, o2::aod::BCsWithTimestamps, aod::EvSels, aod::PVMults, aod::EseQvecPercs, aod::QvectorFT0Cs, aod::QvectorFT0As, aod::QvectorFT0Ms, aod::QvectorFV0As, aod::QvectorBPoss, aod::QvectorBNegs, aod::QvectorBTots, aod::CentFV0As, aod::CentFT0Ms, aod::CentFT0As, aod::CentFT0Cs, aod::CentFT0CVariant2s>;
+  using CandDstarDataWMl = soa::Filtered<soa::Join<aod::HfCandDstars, aod::HfSelDstarToD0Pi, aod::HfMlDstarToD0Pi>>;
+  using CollsWithSPQvecs = soa::Join<aod::Collisions, aod::EvSels, aod::PVMults, aod::QvectorFT0Cs, aod::QvectorFT0As, aod::QvectorFT0Ms, aod::QvectorFV0As, aod::QvectorBPoss, aod::QvectorBNegs, aod::QvectorBTots, aod::CentFV0As, aod::CentFT0Ms, aod::CentFT0As, aod::CentFT0Cs, aod::CentFT0CVariant2s>;
+  using CollsWithEsEQvecs = soa::Join<aod::Collisions, aod::EvSels, aod::PVMults, aod::EseQvecPercs, aod::CentFV0As, aod::CentFT0Ms, aod::CentFT0As, aod::CentFT0Cs, aod::CentFT0CVariant2s>;
+  using CollsWithSPEsEQvecs = soa::Join<aod::Collisions, aod::EvSels, aod::PVMults, aod::EseQvecPercs, aod::QvectorFT0Cs, aod::QvectorFT0As, aod::QvectorFT0Ms, aod::QvectorFV0As, aod::QvectorBPoss, aod::QvectorBNegs, aod::QvectorBTots, aod::CentFV0As, aod::CentFT0Ms, aod::CentFT0As, aod::CentFT0Cs, aod::CentFT0CVariant2s>;
   using TracksWithExtra = soa::Join<aod::Tracks, aod::TracksExtra>;
 
   Filter filterSelectDsCandidates = aod::hf_sel_candidate_ds::isSelDsToKKPi >= selectionFlag || aod::hf_sel_candidate_ds::isSelDsToPiKK >= selectionFlag;
   Filter filterSelectDplusCandidates = aod::hf_sel_candidate_dplus::isSelDplusToPiKPi >= selectionFlag;
   Filter filterSelectD0Candidates = aod::hf_sel_candidate_d0::isSelD0 >= selectionFlag || aod::hf_sel_candidate_d0::isSelD0bar >= selectionFlag;
+  Filter filterSelectDstarCandidates = aod::hf_sel_candidate_dstar::isSelDstarToD0Pi == true;
   Filter filterSelectLcCandidates = aod::hf_sel_candidate_lc::isSelLcToPKPi >= selectionFlag || aod::hf_sel_candidate_lc::isSelLcToPiKP >= selectionFlag;
   Filter filterSelectXicCandidates = aod::hf_sel_candidate_xic::isSelXicToPKPi >= selectionFlag || aod::hf_sel_candidate_xic::isSelXicToPiKP >= selectionFlag;
   Filter filterSelectXic0Candidates = aod::hf_sel_toxipi::resultSelections == true;
@@ -198,6 +202,7 @@ struct HfTaskFlowCharmHadrons {
   Partition<CandDsDataWMl> selectedDsToPiKKWMl = aod::hf_sel_candidate_ds::isSelDsToPiKK >= selectionFlag;
   Partition<CandD0DataWMl> selectedD0ToPiKWMl = aod::hf_sel_candidate_d0::isSelD0 >= selectionFlag;
   Partition<CandD0DataWMl> selectedD0ToKPiWMl = aod::hf_sel_candidate_d0::isSelD0bar >= selectionFlag;
+  Partition<CandDstarDataWMl> selectedDstarToD0PiWMl = aod::hf_sel_candidate_dstar::isSelDstarToD0Pi == true;
   Partition<CandLcDataWMl> selectedLcToPKPiWMl = aod::hf_sel_candidate_lc::isSelLcToPKPi >= selectionFlag;
   Partition<CandLcDataWMl> selectedLcToPiKPWMl = aod::hf_sel_candidate_lc::isSelLcToPiKP >= selectionFlag;
   Partition<CandXicDataWMl> selectedXicToPKPiWMl = aod::hf_sel_candidate_xic::isSelXicToPKPi >= selectionFlag;
@@ -215,6 +220,8 @@ struct HfTaskFlowCharmHadrons {
     ConfigurableAxis thnConfigAxisScalarProd{"thnConfigAxisScalarProd", {100, 0., 1.}, ""};
     ConfigurableAxis thnConfigAxisMlOne{"thnConfigAxisMlOne", {1000, 0., 1.}, ""};
     ConfigurableAxis thnConfigAxisMlTwo{"thnConfigAxisMlTwo", {1000, 0., 1.}, ""};
+    ConfigurableAxis thnConfigAxisMlThree{"thnConfigAxisMlThree", {1000, 0., 1.}, ""};
+    ConfigurableAxis thnConfigAxisNumPvContr{"thnConfigAxisNumPvContr", {1000, -0.5, 4999.5}, "Number of PV contributors"};
     ConfigurableAxis thnConfigAxisOccupancyITS{"thnConfigAxisOccupancyITS", {14, 0, 14000}, ""};
     ConfigurableAxis thnConfigAxisOccupancyFT0C{"thnConfigAxisOccupancyFT0C", {14, 0, 140000}, ""};
     ConfigurableAxis thnConfigAxisNoSameBunchPileup{"thnConfigAxisNoSameBunchPileup", {2, 0, 2}, ""};
@@ -234,6 +241,9 @@ struct HfTaskFlowCharmHadrons {
 
   void init(InitContext&)
   {
+    if (classMl->size() > 3) {
+      LOGP(fatal, "At most three ML scores can be stored. Please check classMl!");
+    }
     if (storeResoOccu && occEstimator == 0) {
       LOGP(fatal, "Occupancy estimation must be enabled to store resolution THnSparse! Please check your configuration!");
     }
@@ -253,6 +263,8 @@ struct HfTaskFlowCharmHadrons {
     const AxisSpec thnAxisScalarProd{thnAxesCfgs.thnConfigAxisScalarProd, "SP"};
     const AxisSpec thnAxisMlOne{thnAxesCfgs.thnConfigAxisMlOne, "Bkg score"};
     const AxisSpec thnAxisMlTwo{thnAxesCfgs.thnConfigAxisMlTwo, "FD score"};
+    const AxisSpec thnAxisMlThree{thnAxesCfgs.thnConfigAxisMlThree, "Prompt score"};
+    const AxisSpec thnAxisNumPvContr{thnAxesCfgs.thnConfigAxisNumPvContr, "Number of PV contributors"};
     const AxisSpec thnAxisOccupancyITS{thnAxesCfgs.thnConfigAxisOccupancyITS, "OccupancyITS"};
     const AxisSpec thnAxisOccupancyFT0C{thnAxesCfgs.thnConfigAxisOccupancyFT0C, "OccupancyFT0C"};
     const AxisSpec thnAxisCandEta{thnAxesCfgs.thnConfigAxisCandidateEta, "#eta"};
@@ -276,7 +288,12 @@ struct HfTaskFlowCharmHadrons {
       axes.insert(axes.end(), {thnAxisCosNPhi, thnAxisSinNPhi, thnAxisCosDeltaPhi});
     }
     if (storeMl) {
-      axes.insert(axes.end(), {thnAxisMlOne, thnAxisMlTwo});
+      if (classMl->size() > 0) {
+        axes.insert(axes.end(), {thnAxisMlOne});
+      }
+      if (classMl->size() > 1) {
+        axes.insert(axes.end(), {thnAxisMlTwo});
+      }
     }
     if (storeCandEta) {
       axes.insert(axes.end(), {thnAxisCandEta});
@@ -295,6 +312,12 @@ struct HfTaskFlowCharmHadrons {
     }
     if (storeRedQVec) {
       axes.insert(axes.end(), {thnAxisRedQVec});
+    }
+    if (storeNumPvContr) {
+      axes.insert(axes.end(), {thnAxisNumPvContr});
+    }
+    if (storeMl && classMl->size() > 2) {
+      axes.insert(axes.end(), {thnAxisMlThree});
     }
     registry.add("hSparseFlowCharm", "THn for SP", HistType::kTHnSparseF, axes);
     registry.add("hCentEventWithCand", "Centrality distributions with charm candidates;Cent;entries", HistType::kTH1F, {{100, 0.f, 100.f}});
@@ -418,8 +441,10 @@ struct HfTaskFlowCharmHadrons {
     addProngIfInSubevent(cand.pxProng0(), cand.pyProng0(), cand.pzProng0());
     addProngIfInSubevent(cand.pxProng1(), cand.pyProng1(), cand.pzProng1());
 
-    // 3-prong channels
-    if constexpr (Channel != DecayChannel::D0ToPiK && Channel != DecayChannel::D0ToKPi) {
+    if constexpr (Channel == DecayChannel::DstarToD0Pi) {
+      addProngIfInSubevent(cand.pxSoftPi(), cand.pySoftPi(), cand.pzSoftPi());
+    } else if constexpr (Channel != DecayChannel::D0ToPiK && Channel != DecayChannel::D0ToKPi) {
+      // Other 3-prong channels
       addProngIfInSubevent(cand.pxProng2(), cand.pyProng2(), cand.pzProng2());
     }
   }
@@ -483,6 +508,7 @@ struct HfTaskFlowCharmHadrons {
   /// \param cosDeltaPhi is the cosine of the n*(phi - evtPl) angle
   /// \param sp is the scalar product
   /// \param outputMl are the ML scores
+  /// \param numPvContributors is the number of PV contributors
   /// \param occupancy is the occupancy of the collision using the track estimator
   /// \param hfevselflag flag of the collision associated to utilsEvSelHf.h
   /// \param redQVec is the reduced Q vector for EsE
@@ -496,6 +522,7 @@ struct HfTaskFlowCharmHadrons {
                const float cosDeltaPhi,
                const float sp,
                const std::vector<float>& outputMl,
+               const int numPvContributors,
                const float occupancy,
                const o2::hf_evsel::HfCollisionRejectionMask hfevselflag,
                const float redQVec)
@@ -520,10 +547,10 @@ struct HfTaskFlowCharmHadrons {
     }
 
     if (storeMl) {
-      values.push_back(outputMl[0]);
-      values.push_back(outputMl[1]);
+      for (size_t iclass = 0; iclass < classMl->size() && iclass < 2; ++iclass) {
+        values.push_back(outputMl[iclass]);
+      }
     }
-
     if (storeCandEta) {
       values.push_back(eta);
     }
@@ -541,6 +568,13 @@ struct HfTaskFlowCharmHadrons {
     }
     if (storeRedQVec) {
       values.push_back(redQVec);
+    }
+
+    if (storeNumPvContr) {
+      values.push_back(numPvContributors);
+    }
+    if (storeMl && classMl->size() > 2) {
+      values.push_back(outputMl[2]);
     }
 
     if (static_cast<int>(values.size()) != ndim) {
@@ -621,11 +655,13 @@ struct HfTaskFlowCharmHadrons {
     float const amplRedQVec = qVecRedComps[2];
 
     if (useOnlineResoCorrection) {
+      // Access BC information through the collision's BC index.
+      const auto bc = collision.template bc_as<aod::BCsWithTimestamps>();
       // Per-run update
-      if (collision.runNumber() != lastRunNumber) {
-        LOG(info) << "Run number changed from " << lastRunNumber << " to " << collision.runNumber() << ". Updating resolution values.";
-        qVecResoHelper.update(ccdb, ccdbResoHistPath, resoTripletPath.value, collision.timestamp(), collision.runNumber());
-        lastRunNumber = collision.runNumber();
+      if (bc.runNumber() != lastRunNumber) {
+        LOG(info) << "Run number changed from " << lastRunNumber << " to " << bc.runNumber() << ". Updating resolution values.";
+        qVecResoHelper.update(ccdb, ccdbResoHistPath, resoTripletPath.value, bc.timestamp(), bc.runNumber());
+        lastRunNumber = bc.runNumber();
       }
       scalarProdReso = qVecResoHelper[static_cast<int>(cent - 0.5f)]; // Cent is given in X.5f format
     }
@@ -633,22 +669,27 @@ struct HfTaskFlowCharmHadrons {
     for (const auto& candidate : candidates) {
       float massCand = 0.;
       float signCand = 0.;
-      std::vector<float> outputMl = {-999., -999.};
+      std::vector<float> outputMl = {-999., -999., -999.};
+      auto setMlScores = [&](const auto& mlProb) {
+        for (size_t iclass = 0; iclass < classMl->size() && iclass < outputMl.size(); ++iclass) {
+          const auto classIndex = classMl->at(iclass);
+          if (classIndex < 0 || static_cast<size_t>(classIndex) >= mlProb.size()) {
+            LOGP(fatal, "Configured classMl index is outside the available ML scores.");
+          }
+          outputMl[iclass] = mlProb[classIndex];
+        }
+      };
       if constexpr (std::is_same_v<T1, CandDsDataWMl>) {
         switch (Channel) {
           case DecayChannel::DsToKKPi:
             massCand = HfHelper::invMassDsToKKPi(candidate);
             signCand = 1;
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbDsToKKPi()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbDsToKKPi());
             break;
           case DecayChannel::DsToPiKK:
             massCand = HfHelper::invMassDsToPiKK(candidate);
             signCand = -1;
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbDsToPiKK()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbDsToPiKK());
             break;
           default:
             break;
@@ -660,9 +701,7 @@ struct HfTaskFlowCharmHadrons {
         }
         auto trackprong0 = candidate.template prong0_as<Trk>();
         signCand = trackprong0.sign();
-        for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-          outputMl[iclass] = candidate.mlProbDplusToPiKPi()[classMl->at(iclass)];
-        }
+        setMlScores(candidate.mlProbDplusToPiKPi());
       } else if constexpr (std::is_same_v<T1, CandD0DataWMl>) {
         switch (Channel) {
           case DecayChannel::D0ToPiK:
@@ -671,9 +710,7 @@ struct HfTaskFlowCharmHadrons {
             if (std::abs(massCand - MassD0) < nSigmaMass * sigmaMD0) {
               hasCandInMassWin = true;
             }
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbD0()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbD0());
             break;
           case DecayChannel::D0ToKPi:
             massCand = HfHelper::invMassD0barToKPi(candidate);
@@ -681,28 +718,27 @@ struct HfTaskFlowCharmHadrons {
               hasCandInMassWin = true;
             }
             signCand = candidate.isSelD0() ? 3 : 2; // 3: reflected D0, 2: pure D0bar excluding reflected D0
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbD0bar()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbD0bar());
             break;
           default:
             break;
         }
+      } else if constexpr (std::is_same_v<T1, CandDstarDataWMl>) {
+        // Use the soft-pion charge to select the D0 or D0bar mass hypothesis.
+        signCand = candidate.signSoftPi();
+        massCand = signCand > 0 ? candidate.invMassDstar() - candidate.invMassD0() : candidate.invMassAntiDstar() - candidate.invMassD0Bar();
+        setMlScores(candidate.mlProbDstarToD0Pi());
       } else if constexpr (std::is_same_v<T1, CandLcDataWMl>) {
         switch (Channel) {
           case DecayChannel::LcToPKPi:
             massCand = HfHelper::invMassLcToPKPi(candidate);
             signCand = 1;
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbLcToPKPi()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbLcToPKPi());
             break;
           case DecayChannel::LcToPiKP:
             massCand = HfHelper::invMassLcToPiKP(candidate);
             signCand = -1;
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbLcToPiKP()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbLcToPiKP());
             break;
           default:
             break;
@@ -712,16 +748,12 @@ struct HfTaskFlowCharmHadrons {
           case DecayChannel::XicToPKPi:
             massCand = HfHelper::invMassXicToPKPi(candidate);
             signCand = 1;
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbXicToPKPi()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbXicToPKPi());
             break;
           case DecayChannel::XicToPiKP:
             massCand = HfHelper::invMassXicToPiKP(candidate);
             signCand = -1;
-            for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-              outputMl[iclass] = candidate.mlProbXicToPiKP()[classMl->at(iclass)];
-            }
+            setMlScores(candidate.mlProbXicToPiKP());
             break;
           default:
             break;
@@ -730,9 +762,7 @@ struct HfTaskFlowCharmHadrons {
         massCand = candidate.invMassCharmBaryon();
         signCand = static_cast<float>(candidate.signDecay());
         if constexpr (std::is_same_v<T1, CandXic0DataWMl>) {
-          for (unsigned int iclass = 0; iclass < classMl->size(); iclass++) {
-            outputMl[iclass] = candidate.mlProbToXiPi()[classMl->at(iclass)];
-          }
+          setMlScores(candidate.mlProbToXiPi());
         }
       }
 
@@ -829,7 +859,7 @@ struct HfTaskFlowCharmHadrons {
       }
       if (fillSparse) {
         fillThn(massCand, ptCand, etaCand, signCand, cent, cosNPhi, sinNPhi,
-                cosDeltaPhi, scalprodCand, outputMl, occupancy, hfevflag, redQVec);
+                cosDeltaPhi, scalprodCand, outputMl, collision.numContrib(), occupancy, hfevflag, redQVec);
       }
     }
     if (hasCandInMassWin) {
@@ -840,7 +870,8 @@ struct HfTaskFlowCharmHadrons {
   // Ds with ML
   void processDsMl(CollsWithSPQvecs::iterator const& collision,
                    CandDsDataWMl const&,
-                   TracksWithExtra const& tracks)
+                   TracksWithExtra const& tracks,
+                   aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsDsToKKPiWMl = selectedDsToKKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsDsToPiKKWMl = selectedDsToPiKKWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -852,7 +883,8 @@ struct HfTaskFlowCharmHadrons {
   // Ds with ML EsE
   void processDsEsEMl(CollsWithEsEQvecs::iterator const& collision,
                       CandDsDataWMl const& /*candidatesDs*/,
-                      TracksWithExtra const& tracks)
+                      TracksWithExtra const& tracks,
+                      aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsDsToKKPiWMl = selectedDsToKKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsDsToPiKKWMl = selectedDsToPiKKWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -864,7 +896,8 @@ struct HfTaskFlowCharmHadrons {
   // Ds with ML EsE and SP
   void processDsSPEsEMl(CollsWithSPEsEQvecs::iterator const& collision,
                         CandDsDataWMl const& /*candidatesDs*/,
-                        TracksWithExtra const& tracks)
+                        TracksWithExtra const& tracks,
+                        aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsDsToKKPiWMl = selectedDsToKKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsDsToPiKKWMl = selectedDsToPiKKWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -876,7 +909,8 @@ struct HfTaskFlowCharmHadrons {
   // Dplus with ML
   void processDplusMl(CollsWithSPQvecs::iterator const& collision,
                       CandDplusDataWMl const& candidatesDplus,
-                      TracksWithExtra const& tracks)
+                      TracksWithExtra const& tracks,
+                      aod::BCsWithTimestamps const& /*bcs*/)
   {
     runFlowAnalysis<RunMode::kSP, DecayChannel::DplusToPiKPi>(collision, candidatesDplus, tracks);
   }
@@ -885,7 +919,8 @@ struct HfTaskFlowCharmHadrons {
   // Dplus with ML EsE
   void processDplusEsEMl(CollsWithEsEQvecs::iterator const& collision,
                          CandDplusDataWMl const& candidatesDplus,
-                         TracksWithExtra const& tracks)
+                         TracksWithExtra const& tracks,
+                         aod::BCsWithTimestamps const& /*bcs*/)
   {
     runFlowAnalysis<RunMode::kEsE, DecayChannel::DplusToPiKPi>(collision, candidatesDplus, tracks);
   }
@@ -894,7 +929,8 @@ struct HfTaskFlowCharmHadrons {
   // Dplus with ML SP and EsE
   void processDplusSPEsEMl(CollsWithSPEsEQvecs::iterator const& collision,
                            CandDplusDataWMl const& candidatesDplus,
-                           TracksWithExtra const& tracks)
+                           TracksWithExtra const& tracks,
+                           aod::BCsWithTimestamps const& /*bcs*/)
   {
     runFlowAnalysis<RunMode::kSPEsE, DecayChannel::DplusToPiKPi>(collision, candidatesDplus, tracks);
   }
@@ -903,7 +939,8 @@ struct HfTaskFlowCharmHadrons {
   // D0 with ML
   void processD0Ml(CollsWithSPQvecs::iterator const& collision,
                    CandD0DataWMl const& /*candidatesD0*/,
-                   TracksWithExtra const& tracks)
+                   TracksWithExtra const& tracks,
+                   aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsD0ToPiKWMl = selectedD0ToPiKWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsD0ToKPiWMl = selectedD0ToKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -915,7 +952,8 @@ struct HfTaskFlowCharmHadrons {
   // D0 with ML
   void processD0EsEMl(CollsWithEsEQvecs::iterator const& collision,
                       CandD0DataWMl const& /*candidatesD0*/,
-                      TracksWithExtra const& tracks)
+                      TracksWithExtra const& tracks,
+                      aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsD0ToPiKWMl = selectedD0ToPiKWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsD0ToKPiWMl = selectedD0ToKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -927,7 +965,8 @@ struct HfTaskFlowCharmHadrons {
   // D0 with ML
   void processD0SPEsEMl(CollsWithSPEsEQvecs::iterator const& collision,
                         CandD0DataWMl const& /*candidatesD0*/,
-                        TracksWithExtra const& tracks)
+                        TracksWithExtra const& tracks,
+                        aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsD0ToPiKWMl = selectedD0ToPiKWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsD0ToKPiWMl = selectedD0ToKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -936,10 +975,21 @@ struct HfTaskFlowCharmHadrons {
   }
   PROCESS_SWITCH(HfTaskFlowCharmHadrons, processD0SPEsEMl, "Process D0 candidates with ML for SP and EsE information", false);
 
+  // Dstar with ML
+  void processDstarMl(CollsWithSPQvecs::iterator const& collision,
+                      CandDstarDataWMl const& candidatesDstar,
+                      TracksWithExtra const& tracks,
+                      aod::BCsWithTimestamps const& /*bcs*/)
+  {
+    runFlowAnalysis<RunMode::kSP, DecayChannel::DstarToD0Pi>(collision, candidatesDstar, tracks);
+  }
+  PROCESS_SWITCH(HfTaskFlowCharmHadrons, processDstarMl, "Process Dstar candidates with ML", false);
+
   // Lc with ML
   void processLcMl(CollsWithSPQvecs::iterator const& collision,
                    CandLcDataWMl const& /*candidatesLc*/,
-                   TracksWithExtra const& tracks)
+                   TracksWithExtra const& tracks,
+                   aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsLcToPKPiWMl = selectedLcToPKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsLcToPiKPWMl = selectedLcToPiKPWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -951,7 +1001,8 @@ struct HfTaskFlowCharmHadrons {
   // Xic with ML
   void processXicMl(CollsWithSPQvecs::iterator const& collision,
                     CandXicDataWMl const& /*candidatesXic*/,
-                    TracksWithExtra const& tracks)
+                    TracksWithExtra const& tracks,
+                    aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsXicToPKPiWMl = selectedXicToPKPiWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     auto candsXicToPiKPWMl = selectedXicToPiKPWMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
@@ -963,7 +1014,8 @@ struct HfTaskFlowCharmHadrons {
   // Xic0 with ML
   void processXic0Ml(CollsWithSPQvecs::iterator const& collision,
                      CandXic0DataWMl const& /*candidatesXic0*/,
-                     TracksWithExtra const& tracks)
+                     TracksWithExtra const& tracks,
+                     aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsXic0WMl = selectedXic0WMl->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     runFlowAnalysis<RunMode::kSP, DecayChannel::Xic0ToXiPi>(collision, candsXic0WMl, tracks);
@@ -973,7 +1025,8 @@ struct HfTaskFlowCharmHadrons {
   // Xic0
   void processXic0(CollsWithSPQvecs::iterator const& collision,
                    CandXic0Data const& /*candidatesXic0*/,
-                   TracksWithExtra const& tracks)
+                   TracksWithExtra const& tracks,
+                   aod::BCsWithTimestamps const& /*bcs*/)
   {
     auto candsXic0 = selectedXic0->sliceByCached(aod::hf_cand::collisionId, collision.globalIndex(), cache);
     runFlowAnalysis<RunMode::kSP, DecayChannel::Xic0ToXiPi>(collision, candsXic0, tracks);
